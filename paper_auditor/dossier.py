@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .schema import (Check, CheckStatus, Citation, Claim, Dossier, Gap, GapKind,
-                     Recommendation, Verdict, fit_summary)
+from .schema import (Check, CheckStatus, Citation, Claim, Dossier, EvaluationStatus, Gap,
+                     GapKind, Recommendation, Verdict, fit_summary)
 
 
 def _counts(claims: list[Claim]) -> dict[str, int]:
@@ -18,18 +18,22 @@ def _summary(title: str, claims: list[Claim], checks: list[Check],
     counts = _counts(claims)
     passed = sum(1 for check in checks if check.status is CheckStatus.passed)
     failed = sum(1 for check in checks if check.status is CheckStatus.failed)
+    not_evaluated = sum(1 for claim in claims
+                        if claim.evaluation is EvaluationStatus.not_evaluated)
     if lang == "es":
         text = (f"Auditoría de «{title}». {len(claims)} afirmaciones principales: "
                 f"{counts['Supported']} respaldadas, {counts['Partially supported']} parcialmente "
                 f"respaldadas, {counts['Not supported']} contradichas y "
-                f"{counts['Cannot be assessed']} no evaluables. "
+                f"{counts['Cannot be assessed']} no evaluables; "
+                f"{not_evaluated} no fueron evaluadas. "
                 f"Comprobaciones de datos y código: {passed} correctas y {failed} fallidas. "
                 f"Recomendación: {recommendation.value} (confianza {confidence}).")
     else:
         text = (f"Audit of \"{title}\". {len(claims)} main claims: {counts['Supported']} supported, "
                 f"{counts['Partially supported']} partially supported, "
                 f"{counts['Not supported']} not supported, and "
-                f"{counts['Cannot be assessed']} cannot be assessed. "
+                f"{counts['Cannot be assessed']} cannot be assessed; "
+                f"{not_evaluated} were not evaluated. "
                 f"Data and code checks: {passed} passed, {failed} failed. "
                 f"Recommendation: {recommendation.value} (confidence: {confidence}).")
     return fit_summary(text)
@@ -119,6 +123,8 @@ def render_markdown(dossier: Dossier) -> str:
     if dossier.claims:
         for index, claim in enumerate(dossier.claims, start=1):
             lines.append(f"{index}. **{claim.id}** — {claim.statement}")
+            if claim.section:
+                lines.append(f"   - Section: {claim.section}")
             if claim.reported_values:
                 lines.append(f"   - Reported values: {', '.join(claim.reported_values)}")
     else:
@@ -126,8 +132,9 @@ def render_markdown(dossier: Dossier) -> str:
     lines += ["", "## Evidence check", ""]
     if dossier.claims:
         for claim in dossier.claims:
-            lines += [f"### {claim.id} — {claim.verdict.value} "
-                      f"(`rubric_label`: {claim.rubric_label.value}; "
+            lines += [f"### {claim.id} — {claim.evaluation.value} "
+                      f"(verdict: {claim.verdict.value}; "
+                      f"`rubric_label`: {claim.rubric_label.value}; "
                       f"confidence: {claim.confidence})", "",
                       claim.notes or claim.reasoning or "No reasoning recorded.", ""]
             if claim.citations:

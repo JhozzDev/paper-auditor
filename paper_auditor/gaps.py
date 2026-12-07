@@ -4,9 +4,8 @@ from __future__ import annotations
 from .schema import Check, CheckStatus, Gap, GapKind
 
 
-def build_gaps(data_code_checks: list[Check], missing_items: list[str],
-               limitations: list[str]) -> list[Gap]:
-    """Only failed checks become documented problems; absences become missing information."""
+def build_gaps(data_code_checks: list[Check], missing_items: list[str]) -> list[Gap]:
+    """Only failed checks become documented problems; paper absences become missing information."""
     gaps: list[Gap] = []
     seen: set[str] = set()
     for check in data_code_checks:
@@ -18,7 +17,7 @@ def build_gaps(data_code_checks: list[Check], missing_items: list[str],
         seen.add(key)
         gaps.append(Gap(kind=GapKind.documented, text=f"{check.name}: {check.detail}",
                         citations=check.citations[:3]))
-    for item in missing_items + limitations:
+    for item in missing_items:
         key = f"missing:{item[:100]}"
         if key in seen:
             continue

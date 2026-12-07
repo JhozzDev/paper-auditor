@@ -34,6 +34,13 @@ class CheckStatus(str, Enum):
     not_applicable = "not_applicable"
 
 
+class EvaluationStatus(str, Enum):
+    """Was the claim judged at all? Distinct from the four verdicts."""
+
+    not_evaluated = "Not evaluated"
+    evaluated = "Evaluated"
+
+
 class GapKind(str, Enum):
     documented = "documented_problem"
     missing = "missing_information"
@@ -85,34 +92,45 @@ CheckResult = Check  # backwards-compatible name used by the renderer
 class ClaimVerdict(BaseModel):
     verdict: Verdict = Verdict.cannot
     rubric_label: RubricLabel = RubricLabel.cannot
+    evaluation: EvaluationStatus = EvaluationStatus.not_evaluated
     citations: list[Citation] = Field(default_factory=list)
     notes: str = ""
 
     @model_validator(mode="after")
     def _sync(self):
         self.rubric_label = coerce_rubric_label(self.rubric_label, self.verdict)
+        if self.verdict is not Verdict.cannot:
+            self.evaluation = EvaluationStatus.evaluated
         return self
 
 
 class Claim(BaseModel):
     id: str
     statement: str
+    section: str | None = None
     reported_values: list[str] = Field(default_factory=list)
     source_chunk_ids: list[str] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     checks: list[Check] = Field(default_factory=list)
     verdict: Verdict = Verdict.cannot
     rubric_label: RubricLabel = RubricLabel.cannot
+    evaluation: EvaluationStatus = EvaluationStatus.not_evaluated
     confidence: Confidence = "low"
     reasoning: str = ""
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _judged_claims_are_evaluated(self):
+        if self.verdict is not Verdict.cannot:
+            self.evaluation = EvaluationStatus.evaluated
+        return self
 
     def sync_rubric(self) -> None:
         self.rubric_label = coerce_rubric_label(self.rubric_label, self.verdict)
 
     def claim_verdict(self) -> ClaimVerdict:
         return ClaimVerdict(verdict=self.verdict, rubric_label=self.rubric_label,
-                            citations=self.citations,
+                            evaluation=self.evaluation, citations=self.citations,
                             notes=self.notes or self.reasoning)
 
 

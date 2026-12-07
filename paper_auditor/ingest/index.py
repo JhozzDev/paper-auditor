@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CODE_EXT = {".py", ".r", ".rmd", ".ipynb", ".sh", ".bash", ".ps1", ".jl", ".m"}
-DATA_EXT = {".csv", ".tsv", ".xlsx", ".xls", ".json", ".parquet", ".dta", ".sav", ".txt"}
+DATA_EXT = {".csv", ".tsv", ".xlsx", ".xls", ".json", ".parquet", ".dta", ".sav",
+            ".rda", ".rds", ".txt"}
 DOC_EXT = {".pdf", ".docx", ".md", ".txt", ".rtf"}
 
 
@@ -74,15 +75,16 @@ def inventory(folder: str | Path) -> Inventory:
                           "ext": ext, "category": category})
     inv.has_pdf = (folder / "paper.pdf").is_file() or any(
         f["path"].lower().endswith(".pdf") and "/" not in f["path"] for f in inv.files)
-    inv.has_data = any(f["path"].startswith("data/") for f in inv.files)
-    inv.has_supplements = any(f["path"].startswith("supplements/") for f in inv.files)
+    inv.has_data = any(f["category"] == "data" for f in inv.files)
+    inv.has_supplements = any("supplement" in part.lower()
+                              for f in inv.files for part in f["path"].split("/"))
     inv.has_code = any(f["category"] == "code" for f in inv.files)
     if not (folder / "paper.pdf").is_file():
         inv.missing.append("paper.pdf at folder root")
     if not (folder / "README.md").is_file():
         inv.missing.append("README.md describing the folder")
     if not inv.has_data:
-        inv.missing.append("data/ with raw or derived tables")
+        inv.missing.append("data files (none found anywhere in the folder)")
     if not inv.has_supplements:
         inv.missing.append("supplements/")
     if not inv.has_code:

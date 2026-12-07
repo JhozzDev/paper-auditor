@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .schema import Citation, Claim, RubricLabel, Verdict, rubric_for
+from .schema import (Citation, Claim, EvaluationStatus, RubricLabel, Verdict,
+                     rubric_for)
 
 
 def normalize(text: str) -> str:
@@ -104,6 +105,7 @@ def verify_claim(claim: Claim, chunks_by_id: dict) -> tuple[Claim, list[str]]:
             and not claim.citations:
         claim.verdict = Verdict.cannot
         claim.rubric_label = RubricLabel.cannot
+        claim.evaluation = EvaluationStatus.evaluated  # judged, then failed verification
         claim.confidence = "low"
         note = " [downgraded: no citation survived verification]"
         claim.reasoning = (claim.reasoning + note).strip()

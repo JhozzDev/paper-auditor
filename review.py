@@ -6,6 +6,7 @@ producing a schema-valid dossier with claims marked "Cannot be assessed".
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 import time
@@ -60,14 +61,23 @@ def _detect_identifiers(chunks: list[Chunk]) -> list[str]:
     return found[:25]
 
 
-def _dedupe(chunks: list[Chunk], errors: list[str]) -> list[Chunk]:
+def _dedupe(chunks: list[Chunk], errors: list[str]) -> tuple[list[Chunk], int]:
+    """Never drop a chunk: a colliding ID is renamed and the rename is recorded."""
     unique: dict[str, Chunk] = {}
+    ordered: list[Chunk] = []
+    collisions = 0
     for chunk in chunks:
-        if chunk.id in unique:
-            errors.append(f"duplicate chunk id dropped: {chunk.id}")
-            continue
+        original = chunk.id
+        if original in unique:
+            collisions += 1
+            suffix = 2
+            while f"{original}~{suffix}" in unique:
+                suffix += 1
+            chunk = chunk.model_copy(update={"id": f"{original}~{suffix}"})
+            errors.append(f"chunk id collision renamed: {original} -> {chunk.id}")
         unique[chunk.id] = chunk
-    return list(unique.values())
+        ordered.append(chunk)
+    return ordered, collisions
 
 
 def _title_from_readme(folder: Path) -> str:
@@ -125,7 +135,8 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
             limitations.append(f"Table ingest error: {table_info['error']}")
 
     supp_chunks, profiles = _stage(
-        "supplement_ingest", lambda: ingest_supplements(paper_id, folder), ([], []), errors)
+        "supplement_ingest",
+        lambda: ingest_supplements(paper_id, folder, files=inv.files), ([], []), errors)
     chunks.extend(supp_chunks)
     code_chunks, scripts = _stage(
         "code_ingest", lambda: ingest_code(paper_id, folder), ([], []), errors)
@@ -137,13 +148,17 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         chunks.extend(fallback)
         if not fallback:
             limitations.append("No readable text, data, code or README chunks were available.")
-    chunks = _dedupe(chunks, errors)
+    chunk_count_raw = len(chunks)
+    chunks, collisions = _dedupe(chunks, errors)
 
     title = (pdf_info.get("title") or _title_from_readme(folder)
              or (folder.name if folder.name else paper_id))[:200]
 
+    claim_stats: dict = {}
     claims: list[Claim] = _stage(
-        "claims", lambda: extract_placeholder_claims(chunks, cfg.max_claims), [], errors)
+        "claims",
+        lambda: extract_placeholder_claims(chunks, cfg.max_claims, stats=claim_stats),
+        [], errors)
     if not claims:
         claims = [Claim(
             id="C1", statement="No claim could be extracted from the supplied materials.",
@@ -153,9 +168,13 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     chunks_by_id = {chunk.id: chunk for chunk in chunks}
     verified_claims: list[Claim] = []
     for claim in claims:
+        had_citations = bool(claim.citations)
         checked, issues = _stage(
             "verify_citations", lambda claim=claim: verify_claim(claim, chunks_by_id),
             (claim, ["verification failed"]), errors)
+        if had_citations and not checked.citations:
+            limitations.append(f"{claim.id} dropped: no citation survived verification.")
+            continue
         verified_claims.append(checked)
         if issues and any("downgraded" in issue for issue in issues):
             limitations.append(f"{claim.id}: citation verification downgraded the placeholder.")
@@ -194,38 +213,61 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
                     f"{table_info.get('figures', 0)} figure chunk(s), "
                     f"{caption_count} table/figure chunk(s).")
             if caption_count else "No table or figure captions detected."))
+    ingested = [profile for profile in profiles if profile.get("status") == "ingested"]
+    profiled = [profile for profile in profiles if profile.get("status") == "profiled"]
+    unreadable = [profile for profile in profiles if profile.get("status") == "unreadable"]
+    total_rows = sum(profile.get("rows") or 0 for profile in profiles)
+    unreadable_notes = [f"{profile['path']}: {profile.get('reason') or profile.get('error')}"
+                        for profile in unreadable]
     if not inv.has_data and not inv.has_supplements:
         data_checks.append(Check(name="data_supplements", status=CheckStatus.cannot_run,
-                                 detail="No data/ or supplements/ folder was supplied."))
+                                 detail="No data or supplement files were found anywhere "
+                                        "in the folder."))
     else:
-        tabular = [profile for profile in profiles if profile.get("rows") is not None]
-        total_rows = sum(profile.get("rows", 0) or 0 for profile in tabular)
-        broken = [profile for profile in profiles if profile.get("error")]
-        data_checks.append(Check(
-            name="data_supplements",
-            status=CheckStatus.cannot_run if broken else CheckStatus.passed,
-            detail=(f"{len(profiles)} supplement/data file(s); {len(tabular)} tabular file(s); "
-                    f"{total_rows} profiled rows." +
-                    (f" Errors: {'; '.join(str(p['error']) for p in broken)}" if broken else ""))))
+        # An unparsed or oversized file limits the check; it is not a failed check.
+        status = (CheckStatus.cannot_run if unreadable or profiled
+                  else CheckStatus.passed)
+        detail = (f"{len(profiles)} data/supplement file(s): {len(ingested)} ingested, "
+                  f"{len(profiled)} profiled only, {len(unreadable)} unreadable; "
+                  f"{total_rows} profiled rows.")
+        if unreadable_notes:
+            detail += " Not parsed: " + "; ".join(unreadable_notes)
+        data_checks.append(Check(name="data_supplements", status=status, detail=detail))
     data_checks.append(Check(
         name="code",
         status=CheckStatus.cannot_run,
         detail=(f"{len(scripts)} code file(s) discovered; Phase 1 never executes code."
                 if scripts else "No analysis code was supplied.")))
-    inventory_detail = ("Folder inventory complete." if not inv.missing
-                        else "Missing: " + "; ".join(inv.missing))
+    inventory_detail = ("All expected folder items present." if not inv.missing
+                        else "Not present in the supplied folder: " + "; ".join(inv.missing))
     data_checks.append(Check(
         name="inventory",
         status=CheckStatus.passed if inv.has_pdf else CheckStatus.cannot_run,
         detail=inventory_detail))
 
-    missing = list(inv.missing)
+    # Author questions cover paper-level absences only; parsing limits stay limitations.
+    missing: list[str] = []
+    if not inv.has_code:
+        missing.append("analysis code or scripts")
+    if not inv.has_data and not inv.has_supplements:
+        missing.append("data or supplementary materials")
+    limitations.extend(f"Unparsed file: {note}" for note in unreadable_notes)
+    if profiled:
+        limitations.append("Partially parsed data files (sheet inventory only): "
+                           + ", ".join(profile["path"] for profile in profiled))
     if not text_chunks and pdf_path is not None:
-        missing.append("machine-readable text in the PDF")
+        limitations.append("The PDF yielded no paragraph text chunks; claims rely on other materials.")
     limitations.extend(f"Pipeline stage failure: {error}" for error in errors)
-    gaps = _stage("gaps", lambda: build_gaps(data_checks, missing, limitations), [], errors)
+    gaps = _stage("gaps", lambda: build_gaps(data_checks, missing), [], errors)
     questions = _stage("questions", lambda: questions_for_authors(gaps), [], errors)
 
+    text_total = sum(1 for chunk in chunks if chunk.kind == "text")
+    named_sections = sum(1 for chunk in chunks if chunk.kind == "text"
+                         and chunk.section and chunk.section != "Front matter")
+    index_digest = hashlib.sha1()
+    for chunk in sorted(chunks, key=lambda item: item.id):
+        index_digest.update(chunk.id.encode("utf-8"))
+        index_digest.update(hashlib.sha1(chunk.text.encode("utf-8")).hexdigest().encode("ascii"))
     metadata = {
         "phase": 1,
         "deterministic": True,
@@ -235,12 +277,19 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         "supplement_profiles": profiles,
         "code_files": scripts,
         "chunk_count": len(chunks),
+        "chunk_count_raw": chunk_count_raw,
+        "chunk_collisions": collisions,
         "chunk_kinds": {},
+        "claims": claim_stats,
+        "section_coverage": (round(named_sections / text_total, 3) if text_total else 0.0),
+        "index_sha1": index_digest.hexdigest(),
         "stage_errors": errors,
         "elapsed_seconds": 0.0,
     }
     for chunk in chunks:
         metadata["chunk_kinds"][chunk.kind] = metadata["chunk_kinds"].get(chunk.kind, 0) + 1
+
+    metadata["elapsed_seconds"] = round(time.perf_counter() - started, 3)
 
     try:
         dossier = assemble_dossier(
@@ -262,7 +311,6 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
             claims=[fallback], recommendation=Recommendation.major, confidence="low",
             limitations=[f"Dossier assembly error: {type(exc).__name__}: {exc}"],
             metadata=metadata)
-    metadata["elapsed_seconds"] = round(time.perf_counter() - started, 3)
     paths = write_dossier(dossier, cfg.out_dir)
     return dossier, paths
 

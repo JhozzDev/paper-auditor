@@ -102,7 +102,8 @@ def test_folder_without_pdf_still_produces_valid_dossier(tmp_path):
     _assert_valid_dossier(tmp_path / "outputs" / dossier.paper_id)
     checks = {check.name: check for check in dossier.data_code_check}
     assert checks["pdf_text"].status is CheckStatus.cannot_run
-    assert any("paper.pdf" in gap.text for gap in dossier.gaps)
+    assert "paper.pdf" in checks["inventory"].detail
+    assert not any("paper.pdf" in question for question in dossier.questions)
 
 
 def test_missing_folder_does_not_crash(tmp_path):
