@@ -2,6 +2,13 @@
 
 The dossier is assembled from these objects; downstream code must never invent
 fields outside this schema.
+
+Changes vs. the previous version:
+* One single Verdict -> RubricLabel mapping (`rubric_for`); `coerce_rubric_label`
+  delegates to it, so the logic is no longer duplicated.
+* `Claim.claim_type` (result / background / method / unknown).
+* `Dossier` cannot carry a recommendation stronger than the conservative default
+  unless `justification` holds at least one verified citation.
 """
 from __future__ import annotations
 
@@ -11,7 +18,10 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 Confidence = Literal["low", "medium", "high"]
+ClaimType = Literal["result", "background", "method", "unknown"]
 MAX_SUMMARY_WORDS = 150
+NO_EVIDENCE_LIMITATION = ("No verified citation supports a stronger recommendation; "
+                          "the conservative default (Major revision, low confidence) is retained.")
 
 
 class Verdict(str, Enum):
@@ -35,7 +45,7 @@ class CheckStatus(str, Enum):
 
 
 class EvaluationStatus(str, Enum):
-    """Was the claim judged at all? Distinct from the four verdicts."""
+    """Was the claim judged at all? Distinct from the verdicts."""
 
     not_evaluated = "Not evaluated"
     evaluated = "Evaluated"
@@ -51,6 +61,15 @@ class Recommendation(str, Enum):
     minor = "Minor revision"
     major = "Major revision"
     reject = "Reject"
+    not_determined = "Not determined: no claim was assessed"
+
+
+ValueRole = Literal[
+    "estimate", "ci_low", "ci_high", "p_value", "n", "percent", "mean", "sd", "other"
+]
+ClaimKind = Literal[
+    "effect", "association", "performance", "descriptive", "methodological", "other"
+]
 
 
 class Chunk(BaseModel):
@@ -76,10 +95,28 @@ class Citation(BaseModel):
     location: str | None = None
 
 
+class ReportedValue(BaseModel):
+    """A number the paper reports, with a role so it is not a bare string."""
+
+    role: ValueRole = "other"
+    value: str
+    unit: str = ""
+    context: str = ""
+
+
+class SubFinding(BaseModel):
+    """Optional part of a verdict, for example a text/table inconsistency."""
+
+    text: str
+    citations: list[Citation] = Field(default_factory=list)
+    contradicted: bool = False
+
+
 class Check(BaseModel):
     name: str
     status: CheckStatus
     detail: str
+    scope: Literal["ingestion", "verification"] = "ingestion"
     citations: list[Citation] = Field(default_factory=list)
     value: float | str | None = None
     expected: float | str | None = None
@@ -87,6 +124,28 @@ class Check(BaseModel):
 
 
 CheckResult = Check  # backwards-compatible name used by the renderer
+
+
+def rubric_for(verdict: Verdict | str, has_contradiction: bool = False) -> RubricLabel:
+    """The only place where a Verdict becomes one of the three rubric labels.
+
+    "Partially supported" is Contradicted only when a sub-part was contradicted;
+    otherwise it falls back to Cannot be assessed (the nuance lives in `reasoning`).
+    """
+    verdict = Verdict(verdict)
+    if verdict is Verdict.supported:
+        return RubricLabel.verified
+    if verdict is Verdict.not_supported:
+        return RubricLabel.contradicted
+    if verdict is Verdict.partial and has_contradiction:
+        return RubricLabel.contradicted
+    return RubricLabel.cannot
+
+
+def coerce_rubric_label(value, verdict: Verdict | str) -> RubricLabel:
+    """Re-derive the rubric label; a previous 'Contradicted' is kept for partial verdicts."""
+    raw = value.value if isinstance(value, RubricLabel) else str(value)
+    return rubric_for(verdict, has_contradiction=(raw == RubricLabel.contradicted.value))
 
 
 class ClaimVerdict(BaseModel):
@@ -108,9 +167,13 @@ class Claim(BaseModel):
     id: str
     statement: str
     section: str | None = None
+    claim_type: ClaimType = "unknown"
+    claim_kind: str = ""
     reported_values: list[str] = Field(default_factory=list)
+    values: list[ReportedValue] = Field(default_factory=list)
     source_chunk_ids: list[str] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
+    sub_findings: list[SubFinding] = Field(default_factory=list)
     checks: list[Check] = Field(default_factory=list)
     verdict: Verdict = Verdict.cannot
     rubric_label: RubricLabel = RubricLabel.cannot
@@ -132,21 +195,6 @@ class Claim(BaseModel):
         return ClaimVerdict(verdict=self.verdict, rubric_label=self.rubric_label,
                             evaluation=self.evaluation, citations=self.citations,
                             notes=self.notes or self.reasoning)
-
-
-def coerce_rubric_label(value, verdict: Verdict | str) -> RubricLabel:
-    """Rubric has its own labels; enforce the mapping documented in README."""
-    verdict = Verdict(verdict)
-    if verdict is Verdict.supported:
-        return RubricLabel.verified
-    if verdict is Verdict.not_supported:
-        return RubricLabel.contradicted
-    if verdict is Verdict.partial:
-        # Partial only maps to Contradicted when a sub-part was contradicted.
-        raw = value.value if isinstance(value, RubricLabel) else str(value)
-        return RubricLabel.contradicted if raw == RubricLabel.contradicted.value \
-            else RubricLabel.cannot
-    return RubricLabel.cannot
 
 
 class Gap(BaseModel):
@@ -180,6 +228,31 @@ class Dossier(BaseModel):
             raise ValueError(f"summary exceeds {MAX_SUMMARY_WORDS} words")
         return value
 
+    @model_validator(mode="after")
+    def _recommendation_needs_evidence(self):
+        """No assessed claim -> not determined. Strong calls need a verified citation."""
+        evaluated = any(
+            claim.evaluation is EvaluationStatus.evaluated for claim in self.claims)
+        if not evaluated:
+            self.recommendation = Recommendation.not_determined
+            self.confidence = "low"
+            return self
+        cannot = sum(1 for claim in self.claims if claim.verdict is Verdict.cannot)
+        majority_cannot = bool(self.claims) and cannot * 2 > len(self.claims)
+        if not self.justification:
+            if self.recommendation is not Recommendation.major:
+                self.recommendation = Recommendation.major
+            self.confidence = "low"
+            if NO_EVIDENCE_LIMITATION not in self.limitations:
+                self.limitations.append(NO_EVIDENCE_LIMITATION)
+            return self
+        strong = self.recommendation in {Recommendation.accept, Recommendation.reject}
+        if self.confidence == "high" and (majority_cannot or (strong and not self.justification)):
+            self.confidence = "medium"
+        if majority_cannot and self.confidence == "high":
+            self.confidence = "medium"
+        return self
+
 
 def fit_summary(text: str, max_words: int = MAX_SUMMARY_WORDS) -> str:
     """Trim generated text to the hard schema limit without cutting mid-word."""
@@ -187,16 +260,6 @@ def fit_summary(text: str, max_words: int = MAX_SUMMARY_WORDS) -> str:
     if len(words) <= max_words:
         return text.strip()
     return " ".join(words[:max_words]).rstrip(" ,;:") + "."
-
-
-def rubric_for(verdict: Verdict, has_contradiction: bool = False) -> RubricLabel:
-    if verdict is Verdict.supported:
-        return RubricLabel.verified
-    if verdict is Verdict.not_supported:
-        return RubricLabel.contradicted
-    if verdict is Verdict.partial and has_contradiction:
-        return RubricLabel.contradicted
-    return RubricLabel.cannot
 
 
 def parse_verdict(value: str) -> Verdict:

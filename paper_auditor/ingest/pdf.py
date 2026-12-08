@@ -2,6 +2,19 @@
 
 PyMuPDF is the primary reader; pdfplumber is a fallback when it is unavailable.
 OCR is never silently invented: a scanned PDF is reported as such.
+
+Changes in this version:
+* Structured abstracts (BACKGROUND / METHODS / RESULTS / CONCLUSIONS on page 1) are
+  labelled "Abstract: Results" etc. instead of leaking their last label ("Conclusions")
+  into the unheaded introduction that follows.
+* When the abstract ends and no "Introduction" heading follows (NEJM style), the next
+  paragraph is labelled "Introduction" with meta.section_source == "inferred".
+* Paragraphs split across blocks/columns are rejoined through `_clean`, so a hyphenated
+  word ("immunother-" + "apy") is de-hyphenated instead of being glued with a space.
+  Soft hyphens (U+00AD) and Unicode hyphens are handled.
+* `info["truncated"]` / `info["pages_read"]` are set when `max_pages` cuts the PDF.
+* `info["path"]` no longer leaks an absolute path.
+* `meta["section_source"]` is one of vocabulary | font | abstract | inferred | default.
 """
 from __future__ import annotations
 
@@ -27,10 +40,24 @@ TOP_LEVEL = {
     "references", "references and notes", "acknowledgements", "acknowledgments",
     "supplementary", "supplementary materials", "data availability", "code availability",
 }
+# Structured-abstract labels (NEJM, JAMA, Lancet, BMJ...). Only the first group may *open* an
+# abstract on page 1; once open, every label in the set stays inside it.
+ABSTRACT_ENTRY = {"background", "objective", "objectives", "purpose", "aims", "importance",
+                  "context", "design", "setting"}
+ABSTRACT_SUBHEADS = ABSTRACT_ENTRY | {
+    "participants", "patients", "methods", "measurements", "main outcome measures",
+    "results", "findings", "conclusion", "conclusions", "interpretation", "funding",
+}
+ABSTRACT_LAST = {"conclusion", "conclusions", "interpretation", "funding"}
 TITLE_NOISE = {
     "article", "original article", "review article", "research article", "brief report",
     "editorial", "perspective", "correspondence", "letters", "contents", "abstract",
+    "untitled", "microsoft word", "microsoft word - document", "document", "pdf",
+    "pdf document", "adobe acrobat document", "unknown",
 }
+_GENERIC_PREFIX = re.compile(
+    r"^(?:(?:original|research|review)\s+article|brief\s+report|editorial)\s*[:.\-–—]?\s*",
+    re.IGNORECASE)
 MAX_PARA_CHARS = 4000
 
 
@@ -39,7 +66,10 @@ def _span_bold(span: dict) -> bool:
 
 
 def _clean(text: str) -> str:
-    text = re.sub(r"-\n(?=[a-z])", "", text)  # de-hyphenate line wraps
+    # De-hyphenate line wraps, including Unicode hyphens and soft hyphens, then drop
+    # any leftover soft hyphen ("Medicine \u00adDivision").
+    text = re.sub(r"[-\u2010\u2011\u00ad]\s*\n\s*(?=[a-z])", "", text)
+    text = text.replace("\u00ad", "")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -74,7 +104,7 @@ def _is_heading(line: str, size: float = 0.0, bold: bool = False,
     if any(char.isdigit() for char in raw) or any(char in raw for char in "†‡§%*&#|<>^"):
         return False
     word = _normalise_heading(raw)
-    if word.lower() in HEADINGS:
+    if word.lower() in HEADINGS or word.lower() in ABSTRACT_SUBHEADS:
         return True
     if word.lower() in TITLE_NOISE:
         return False
@@ -112,6 +142,29 @@ def _place_heading(name: str, container: str) -> tuple[str, str]:
     return (f"{container}: {name}" if container else name), container
 
 
+def _label_heading(name: str, container: str, page_no: int, state: dict) -> tuple[str, str, str]:
+    """Resolve a heading to (section, container, source), tracking a structured abstract.
+
+    state["abstract"]: None -> "open" -> "last" -> "closed".
+    A structured abstract can only open on page 1 with an entry label (Background, ...);
+    inside it, "Methods"/"Results"/"Conclusions" stay "Abstract: ...".
+    """
+    low = name.strip().lower()
+    state["pending_close"] = False
+    mode = state["abstract"]
+    if low == "abstract":
+        state["abstract"] = "open"
+        return "Abstract", "Abstract", "vocabulary"
+    opens = mode is None and page_no == 1 and low in ABSTRACT_ENTRY
+    if low in ABSTRACT_SUBHEADS and (mode in {"open", "last"} or opens):
+        state["abstract"] = "last" if (low in ABSTRACT_LAST or mode == "last") else "open"
+        return f"Abstract: {name.strip().title()}", "Abstract", "abstract"
+    if mode in {"open", "last"}:
+        state["abstract"] = "closed"
+    section, new_container = _place_heading(name, container)
+    return section, new_container, ("vocabulary" if low in HEADINGS else "font")
+
+
 def _section_slug(section: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", section.lower()).strip("-")
     return (slug or "body")[:32]
@@ -126,6 +179,39 @@ def _boilerplate(pages: list[tuple[int, list[tuple]]]) -> set[str]:
         counts.update(seen)
     threshold = max(3, len(pages) // 2)
     return {text for text, count in counts.items() if count >= threshold}
+
+
+def is_generic_title(title: str) -> bool:
+    """True when a PDF metadata title is empty or a journal boilerplate label."""
+    raw = re.sub(r"\s+", " ", (title or "")).strip()
+    stripped = _GENERIC_PREFIX.sub("", raw).strip(" .:-–—")
+    low = stripped.lower()
+    if len(low) < 12 or low in TITLE_NOISE:
+        return True
+    if low.endswith(".pdf") or any(bad in low for bad in ("www.", "doi:", "http://", "https://")):
+        return True
+    return False
+
+
+def resolve_title(metadata_title: str, page_title: str) -> tuple[str, str]:
+    """Metadata first; largest page-1 line if that is empty or generic."""
+    raw = re.sub(r"\s+", " ", (metadata_title or "")).strip()
+    stripped = _GENERIC_PREFIX.sub("", raw).strip()
+    if raw and not is_generic_title(raw):
+        chosen = stripped if stripped and not is_generic_title(stripped) else raw
+        return chosen[:200], "pdf_metadata"
+    page = re.sub(r"\s+", " ", (page_title or "")).strip()
+    if page and not is_generic_title(page):
+        return page[:200], "page1_largest_line"
+    return "", ""
+
+
+def choose_title(pdf_title: str, folder_name: str) -> str:
+    """Last resort after metadata and the page-1 line: the folder name."""
+    title = (pdf_title or "").strip()
+    if title and not is_generic_title(title):
+        return title[:200]
+    return (folder_name or "paper")[:200]
 
 
 def _page_title(lines: list[tuple]) -> str:
@@ -170,6 +256,32 @@ def _split_large(text: str, limit: int = MAX_PARA_CHARS) -> list[str]:
     return out
 
 
+def _join_lowercase_continuations(chunks: list[Chunk]) -> list[Chunk]:
+    """Glue a chunk that resumes in lowercase onto the previous text chunk.
+
+    Two-column and page breaks often split one sentence into two chunks. The
+    kept chunk keeps its id; the fragment is not emitted on its own.
+    """
+    kept: list[Chunk] = []
+    for chunk in chunks:
+        text = chunk.text.lstrip()
+        prev = kept[-1] if kept else None
+        if (prev is not None and prev.kind == "text" and chunk.kind == "text"
+                and prev.file == chunk.file and text[:1].islower()
+                and abs((chunk.page or 0) - (prev.page or 0)) <= 1
+                and (prev.section == chunk.section
+                     or not re.search(r"[.!?][\"')\]]*$", prev.text.rstrip()))):
+            merged = prev.text.rstrip()
+            if merged.endswith("-"):
+                merged = merged[:-1] + text
+            else:
+                merged = f"{merged} {text}"
+            kept[-1] = prev.model_copy(update={"text": merged})
+            continue
+        kept.append(chunk)
+    return kept
+
+
 def _paragraphs(text: str) -> list[str]:
     return [part for part in _split_large(_clean(text)) if len(part) >= 40]
 
@@ -184,7 +296,7 @@ def _id_for(paper_id: str, page_no: int, section: str, idx: int,
 
 def _emit(chunks: list[Chunk], paper_id: str, page_no: int, section: str,
           text: str, bbox, kind: str, rel_path: str | None,
-          counts: dict[tuple[int, str], int]) -> None:
+          counts: dict[tuple[int, str], int], source: str | None = None) -> None:
     for paragraph in _paragraphs(text):
         key = (page_no, _section_slug(section))
         counts[key] = counts.get(key, 0) + 1
@@ -194,7 +306,8 @@ def _emit(chunks: list[Chunk], paper_id: str, page_no: int, section: str,
             section=section, bbox=bbox,
             label=f"p. {page_no} / {section}",
             file=rel_path or "paper.pdf",
-            meta={"section_source": "vocabulary" if section.lower() in HEADINGS else "font"},
+            meta={"section_source": source
+                  or ("vocabulary" if section.lower() in HEADINGS else "font")},
         ))
 
 
@@ -203,8 +316,8 @@ def extract_pdf_chunks(paper_id: str, pdf_path: str | Path, kind: str = "text",
                        max_pages: int | None = None) -> tuple[list[Chunk], dict]:
     """Read a PDF. Returns chunks plus diagnostics; never raises on a bad file."""
     path = Path(pdf_path)
-    info = {"path": str(path), "pages": 0, "scanned": False, "title": "", "error": None,
-            "reader": None, "chars": 0}
+    info = {"path": rel_path or path.name, "pages": 0, "pages_read": 0, "truncated": False,
+            "scanned": False, "title": "", "error": None, "reader": None, "chars": 0}
     try:
         import pymupdf as fitz  # PyMuPDF >= 2.0
     except ImportError:
@@ -226,6 +339,7 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
             pages: list[tuple[int, list[tuple]]] = []
             for page_no, page in enumerate(doc, start=1):
                 if max_pages and page_no > max_pages:
+                    info["truncated"] = True
                     break
                 try:
                     raw = page.get_text("dict")
@@ -255,23 +369,36 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                         lines.append((text, size, bold, block_no, bbox, head, all_bold))
                 info["chars"] += sum(len(text) for text, *_ in lines)
                 pages.append((page_no, lines))
+            info["pages_read"] = len(pages)
 
-            if pages:
-                info["title"] = _page_title(pages[0][1])
+            page_title = _page_title(pages[0][1]) if pages else ""
             meta_title = (doc.metadata or {}).get("title", "") or ""
-            if not info["title"] and len(meta_title.strip()) >= 15:
-                info["title"] = meta_title.strip()[:200]
+            info["title"], info["title_source"] = resolve_title(meta_title, page_title)
             boiler = _boilerplate(pages)
             section = "Front matter"
             container = ""
+            source = "default"
+            state = {"abstract": None, "pending_close": False}
             counts: dict[tuple[int, str], int] = {}
             for page_no, lines in pages:
                 body = _body_size(lines)
                 title_size = max((size for text, size, *_ in lines if len(text) >= 20),
                                  default=0.0)
-                if page_no > 1 and section == "Front matter":
-                    section = "Body"  # unheaded main text is not front matter
-                buffer: list[tuple[str, str, list]] = []
+                if page_no > 1:
+                    if state["pending_close"]:
+                        # The abstract's last paragraph ended on the previous page.
+                        section = container = "Introduction"
+                        source = "inferred"
+                    elif state["abstract"] in {"open", "last"} and section.startswith("Abstract"):
+                        section = container = "Body"  # abstract never closed: stop guessing
+                        source = "default"
+                    elif section == "Front matter":
+                        section = "Body"  # unheaded main text is not front matter
+                        source = "default"
+                    if state["abstract"] in {"open", "last"}:
+                        state["abstract"] = "closed"
+                    state["pending_close"] = False
+                buffer: list[tuple[str, str, list, str]] = []
                 para: list[str] = []
 
                 def flush(para=para, buffer=buffer):
@@ -281,9 +408,15 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                     para.clear()
                     if buffer and buffer[-1][0] == section \
                             and not _ends_sentence(buffer[-1][1]) and text[:1].islower():
-                        buffer[-1] = (section, f"{buffer[-1][1]} {text}", buffer[-1][2])
+                        # Same paragraph continued in another block/column: join with a
+                        # newline so _clean can remove a trailing hyphen ("immunother-" "apy").
+                        buffer[-1] = (section, f"{buffer[-1][1]}\n{text}",
+                                      buffer[-1][2], buffer[-1][3])
                     else:
-                        buffer.append((section, text, bbox))
+                        buffer.append((section, text, bbox, source))
+                    if (state["abstract"] == "last" and section.startswith("Abstract")
+                            and _ends_sentence(text)):
+                        state["pending_close"] = True
 
                 block_no = None
                 prev_bold = ""
@@ -305,8 +438,8 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                             flush()
                             block_no = None
                             prev_bold = ""
-                            section, container = _place_heading(
-                                _normalise_heading(phrase) or section, container)
+                            section, container, source = _label_heading(
+                                _normalise_heading(phrase) or "Body", container, page_no, state)
                             para.append(rest)
                             continue
                     run_in = _run_in_heading(text)
@@ -315,7 +448,8 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                         block_no = None
                         prev_bold = ""
                         heading, text = run_in
-                        section, container = _place_heading(heading, container)
+                        section, container, source = _label_heading(
+                            heading, container, page_no, state)
                         para.append(text)
                         continue
                     # Page 1 font headings are abstract subheads; skip the title line.
@@ -324,30 +458,40 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                         flush()
                         block_no = None
                         prev_bold = ""
-                        section, container = _place_heading(
-                            _normalise_heading(text) or section, container)
+                        section, container, source = _label_heading(
+                            _normalise_heading(text) or "Body", container, page_no, state)
                         continue
                     extended = re.match(r"^Extended Data (?:Fig|Table)", text)
                     if extended and section != "Extended Data":
                         flush()
                         block_no = None
                         section = container = "Extended Data"
+                        source = "inferred"
                     reference = _is_reference(text)
                     if reference and prev_reference and section != "References":
                         flush()
                         block_no = None
                         section = container = "References"
+                        source = "inferred"
                     prev_reference = reference
                     if line_block != block_no:
                         flush()
                         block_no = line_block
+                        if state["pending_close"]:
+                            # The abstract's last paragraph is over and no heading follows:
+                            # the unheaded text that comes next is the introduction.
+                            section = container = "Introduction"
+                            source = "inferred"
+                            state["pending_close"] = False
+                            state["abstract"] = "closed"
                     para.append(text)
                     prev_bold = text if all_bold and not text.endswith(".") else ""
                 flush()
-                for sec, text, box in buffer:
-                    _emit(chunks, paper_id, page_no, sec, text, box, kind, rel_path, counts)
-            if info["pages"] and info["chars"] < 50 * info["pages"]:
+                for sec, text, box, src in buffer:
+                    _emit(chunks, paper_id, page_no, sec, text, box, kind, rel_path, counts, src)
+            if info["pages"] and info["chars"] < 50 * info["pages_read"]:
                 info["scanned"] = True
+            chunks = _join_lowercase_continuations(chunks)
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"
     return chunks, info
@@ -368,7 +512,9 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
             counts: dict[tuple[int, str], int] = {}
             for page_no, page in enumerate(pdf.pages, start=1):
                 if max_pages and page_no > max_pages:
+                    info["truncated"] = True
                     break
+                info["pages_read"] = page_no
                 text = page.extract_text() or ""
                 info["chars"] += len(text)
                 if not info["title"] and text.strip():
@@ -386,8 +532,12 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
                 if current:
                     _emit(chunks, paper_id, page_no, section, "\n".join(current),
                           list(page.bbox), kind, rel_path, counts)
-            if info["pages"] and info["chars"] < 50 * info["pages"]:
+            meta = getattr(pdf, "metadata", None) or {}
+            meta_title = meta.get("Title") or meta.get("title") or ""
+            info["title"], info["title_source"] = resolve_title(meta_title, info.get("title", ""))
+            if info["pages"] and info["chars"] < 50 * max(info["pages_read"], 1):
                 info["scanned"] = True
+            chunks = _join_lowercase_continuations(chunks)
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"
     return chunks, info

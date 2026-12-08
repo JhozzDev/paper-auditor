@@ -6,13 +6,13 @@ result with what the authors reported, and mark every claim `Supported`,
 `Partially supported`, `Not supported` or `Cannot be assessed`, with a citation
 that points to an exact chunk of the paper.
 
-**This repository currently implements Phase 1 only.** There is no LLM call, no
-web search and no external fetch. Phase 1 turns an arbitrary paper folder into a
+**Ingestion is deterministic Phase 1.** An optional LLM judge runs only when the
+active provider's key and both model ids are present in the environment; without
+them there is no model call, no web search and no external fetch. Every run turns an arbitrary paper folder into a
 structured, schema-valid dossier and records what could and could not be read.
 Claims are complete sentences copied from the text, each with a verified citation
-and a section, but their verdicts are deliberately left as `Cannot be assessed`
-with `evaluation: Not evaluated`. Phase 2 (LLM judging, reanalysis, sandbox
-execution) is not wired.
+and a section. With no judge, verdicts stay `Cannot be assessed` with
+`evaluation: Not evaluated`. Reanalysis and sandbox execution are not wired.
 
 ## Install
 
@@ -28,6 +28,8 @@ Python 3.10+ is required. Tested on Windows/Python 3.12.
 
 ```bash
 python review.py path/to/paper_folder --out outputs --lang en
+# --no-llm forces the degraded Phase-1 mode even with a key configured
+# --claims-only uses the LLM for claims but skips the verdict judge
 ```
 
 The folder format is:
@@ -59,21 +61,61 @@ python -m pytest -q
 make test
 ```
 
-## Environment variables and models
+## Environment variables, models and cost
 
-Phase 1 needs no secrets and calls no model. `.env.example` contains empty
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` slots reserved for
-Phase 2; they are **not read** by this code.
-
-Optional deterministic settings:
+Ingestion needs no secrets. The optional judge uses the official `google-genai`
+or `openai` SDK; only the active provider's SDK is imported. Models are **not
+hardcoded**: `MODEL_FAST` and `MODEL_STRONG` must come from the environment. If
+the key or either model is missing, `review.py` reports the reason and produces
+the degraded Phase-1 dossier; `--no-llm` forces that mode. No web search, tools
+or model-side external calls: the model may only name `chunk_id`s and literal
+quotes, which code re-verifies. Any provider error is a limitation, never a
+failed review.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `PROVIDER` | `gemini` | `gemini` or `openai` |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | unset | key for the active provider only |
+| `MODEL_FAST` / `MODEL_STRONG` | unset | model ids for `fast` / `strong` calls |
+| `MAX_CONCURRENCY` | `2` | maximum parallel calls |
+| `LLM_TIMEOUT_S` | `90` | per-call timeout in seconds |
+| `CONTEXT_TOKEN_BUDGET` | `6000` | maximum estimated context tokens per claim; long chunks are truncated |
+| `CACHE_DIR` | `.cache/llm` | disk cache keyed by provider+model+system+user+schema |
+| `RPM_LIMIT` / `TPM_LIMIT` / `RPD_LIMIT` | unset | copy from your provider panel; blank means no local limit |
 | `MAX_CLAIMS` | `8` | maximum number of claims extracted |
 | `MAX_PAGES` | unset | cap pages read from the main PDF (supplements are not capped) |
 
-Model names, providers, token counts and costs are intentionally absent: none
-were used. Do not invent numbers for the README's run-details section.
+Calls use a local token bucket for RPM/TPM and a daily request counter for RPD
+("daily quota reached" degrades the paper), up to 4 attempts with exponential
+jitter on 429/5xx/timeouts, one JSON-repair retry and pydantic validation on
+every response. The disk cache means the same input makes zero provider calls
+the second time. Per-call telemetry (provider, model, tokens in/out/cached,
+latency, cost, cache hit, retries, 429 count) is written to
+`outputs/<id>/run_stats.json`; `metadata.llm` records provider, readiness and
+how many claims were judged.
+
+Each claim is judged in its own call. Its chunks are selected and trimmed to
+`CONTEXT_TOKEN_BUDGET` estimated tokens (the claim statement and template are
+reserved first), so one paper with many large chunks cannot burn the free tier's
+TPM in a single request. Truncation is recorded in
+`metadata.llm.context_truncated`, in the Limitations and in
+`run_stats.json.context_usage`; quotes are still verified against the full
+chunk, never the trimmed copy.
+
+### Cost and `pricing.json`
+
+`pricing.json` is editable and ships empty. Add one entry per model:
+
+```json
+{"my-model-id": {"input": 0.30, "cached": 0.075, "output": 2.50, "free_tier": false}}
+```
+
+Prices are **per 1M tokens**. `free_tier: true`, or a missing model, reports the
+cost as `unknown (free tier)` / `unknown`: the tool never invents a price. To
+estimate the equivalent paid cost, copy the current official rate for the exact
+model from your provider's pricing page into these fields, then compare with
+`tokens_in`, `tokens_cached` and `tokens_out` in `run_stats.json`. Rates change,
+so no price is pinned here.
 
 ## Pipeline
 
@@ -108,18 +150,38 @@ were used. Do not invent numbers for the README's run-details section.
    ranked by statistical and numeric content. Fragments, caption chunks, table
    rows and near-duplicates (token Jaccard, plus numeric fingerprint) are rejected
    and counted. Each claim keeps the original sentence as both statement and
-   quote, its section, its reported values and an `evaluation` status. Phase 1
-   leaves every claim `Not evaluated` with the verdict `Cannot be assessed`; no
-   LLM is called.
-6. **Verification** (`verify_citations.py`): any citation must name an existing
+   quote, its section, its reported values and an `evaluation` status. With an LLM
+   configured, `extract_claims()` instead uses `prompts/claims.md` through
+   `call_json(role="fast")`: only abstract/introduction/results/discussion and
+   caption/table chunks enter the bounded context, 3-8 central claims are returned
+   with typed `reported_values`, and code drops any invented `source_chunk_id` or
+   quote. Any LLM failure falls back to this deterministic extractor. Without a
+   judge, every claim stays `Not evaluated` / `Cannot be assessed`.
+6. **Retrieval + judge** (`retrieve.py`, `judge.py`, optional): BM25 ranks all
+   chunks per claim, with boosts for reported numbers and referenced figure/table
+   ids; the source chunk and referenced figures/tables are always included,
+   tabular evidence is reduced to its profile, and the context respects
+   `CONTEXT_TOKEN_BUDGET`. Verdict requests use `call_json(role="strong")` in
+   parallel under `MAX_CONCURRENCY`, with `prompts/judge.md`. Code re-verifies
+   every citation, downgrades unsupported verdicts to `Cannot be assessed`, caps
+   confidence at medium without reanalysis and maps rubric labels. A provider
+   error is recorded and the claims stay as extracted.
+7. **Verification** (`verify_citations.py`): any citation must name an existing
    chunk ID and its quote must occur in that chunk after normalising case,
    whitespace, unicode quotes and dash variants. Invalid citations are deleted;
    a verdict left without a citation is downgraded to `Cannot be assessed`.
    Locations are derived by code from the chunk (`p. X, section Y, Table Z` or
    `file:L<a>-<b>`), never written by a model.
-7. **Dossier** (`dossier.py`): assembles the JSON, validates it with pydantic,
-   and renders the seven required Markdown sections. The summary is generated by
-   code and limited to 150 words by validation.
+8. **Gaps and recommendation** (`gaps.py`, optional): one `call_json(role="strong")`
+   receives claims with verdicts, checks, inventory and limitations through
+   `prompts/gaps.md`. Code re-verifies every citation, drops documented problems
+   without one, caps confidence when most claims are `Cannot be assessed`, and
+   never allows an Accept/Reject with high confidence and no verified evidence.
+   A summary over 150 words is retried once, then safely truncated. Failure falls
+   back to the deterministic gaps and recommendation.
+9. **Dossier** (`dossier.py`): assembles the JSON, validates it with pydantic,
+   and renders the seven required Markdown sections. The summary is capped at
+   150 words by validation.
 
 No stage may abort the run: each is wrapped, failures are recorded in
 `metadata.stage_errors` and in the limitations under "Data and code check", and
@@ -254,8 +316,9 @@ MIT-licensed. No paper data, peer reviews or third-party evaluations are bundled
 
 ## Known limitations (Phase 1)
 
-- No claim is judged; all verdicts are `Cannot be assessed` with
-  `evaluation: Not evaluated` by design.
+- Without a key no claim is judged: verdicts are `Cannot be assessed` with
+  `evaluation: Not evaluated`. With a key the LLM judges the extracted claims;
+  it never recomputes results or executes code.
 - No code execution, no recomputation and no external dataset access.
 - No OCR: scanned PDFs are flagged, not read.
 - Section detection is heuristic. PDFs without headings (the Cohen 2018 PDF) fall

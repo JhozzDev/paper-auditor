@@ -85,23 +85,39 @@ def assemble_dossier(paper_id: str, title: str, claims: list[Claim],
                      questions: list[str], lang: str = "en",
                      identifiers: list[str] | None = None,
                      metadata: dict | None = None,
-                     limitations: list[str] | None = None) -> Dossier:
-    recommendation, confidence = decide_recommendation(claims)
-    justification = _justification(claims, data_code_checks, gaps)
+                     limitations: list[str] | None = None,
+                     summary: str | None = None,
+                     recommendation: Recommendation | None = None,
+                     confidence: str | None = None,
+                     justification: list[Citation] | None = None) -> Dossier:
+    auto_recommendation, auto_confidence = decide_recommendation(claims)
+    recommendation = recommendation or auto_recommendation
+    confidence = confidence or auto_confidence
+    justification = (justification if justification is not None
+                     else _justification(claims, data_code_checks, gaps))
     limitations = list(dict.fromkeys(limitations or []))
     if not justification:
         limitations.append(
             "No verified citation supports a stronger recommendation; the conservative "
             "default (Major revision, low confidence) is retained.")
+    llm_info = (metadata or {}).get("llm") or {}
+    judged = bool(llm_info.get("judged") or llm_info.get("llm_claims"))
     if lang == "es":
-        limitations.append("Fase 1: no se usa un LLM; las afirmaciones quedan como "
-                           "'Cannot be assessed' por diseño.")
+        limitations.append(
+            "Veredictos revisados por el juez LLM; las citas fueron verificadas por código."
+            if judged else
+            "Fase 1: no se usa un LLM; las afirmaciones quedan como "
+            "'Cannot be assessed' por diseño.")
     else:
-        limitations.append("Phase 1: no LLM is used; claims remain 'Cannot be assessed' by design.")
+        limitations.append(
+            "Claims judged by the LLM; citations were verified by code."
+            if judged else
+            "Phase 1: no LLM is used; claims remain 'Cannot be assessed' by design.")
     return Dossier(
         paper_id=paper_id, title=title or paper_id, lang=lang,
-        summary=_summary(title or paper_id, claims, data_code_checks,
-                         recommendation, confidence, lang),
+        summary=(fit_summary(summary) if summary else
+                 _summary(title or paper_id, claims, data_code_checks,
+                          recommendation, confidence, lang)),
         claims=claims, data_code_check=data_code_checks, gaps=gaps, questions=questions,
         recommendation=recommendation, confidence=confidence, justification=justification,
         identifiers=identifiers or [], limitations=limitations, metadata=metadata or {})

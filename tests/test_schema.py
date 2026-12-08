@@ -74,5 +74,5 @@ def test_dossier_renders_the_seven_required_sections():
                     "## Questions for the authors", "## Recommendation"]:
         assert heading in markdown
     assert len(dossier.summary.split()) <= 150
-    assert dossier.recommendation is Recommendation.major
+    assert dossier.recommendation is Recommendation.not_determined
     assert dossier.confidence == "low"

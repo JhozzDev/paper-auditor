@@ -3,18 +3,31 @@
 The LLM (Phase 2) may only name chunk IDs; every quote must appear in the cited
 chunk after normalising case, whitespace and dash variants. Nothing is accepted
 on trust. A citation whose chunk is missing is always rejected.
+
+Changes vs. the previous version:
+* `verify_claim` works on a deep copy; the caller's claim is never half-mutated.
+* A downgrade no longer flips `evaluation` to "Evaluated": a claim keeps the
+  status it had (a claim that a judge evaluated stays evaluated; a Phase-1
+  placeholder stays "Not evaluated").
+* `was_downgraded(issues)` replaces matching on message text in the caller.
+* The rubric label is derived through the single `rubric_for` mapping.
 """
 from __future__ import annotations
 
 import re
 import unicodedata
 
-from .schema import (Citation, Claim, EvaluationStatus, RubricLabel, Verdict,
-                     rubric_for)
+from .schema import (Citation, Claim, RubricLabel, Verdict, rubric_for)
+
+DOWNGRADE_MARK = "verdict downgraded"
 
 
 def normalize(text: str) -> str:
-    """Normalise case, unicode, dash/quote variants and whitespace for containment."""
+    """Normalise case, unicode, dash/quote variants and whitespace for containment.
+
+    The same function is applied to the quote and to the chunk, so extraction
+    artifacts present in both (e.g. 'immunother- apy') never break matching.
+    """
     text = unicodedata.normalize("NFKC", text or "").lower()
     text = (text.replace("\u2019", "'").replace("\u2018", "'")
             .replace("\u201c", '"').replace("\u201d", '"'))
@@ -92,25 +105,44 @@ def verify_citations(citations: list[Citation], chunks_by_id: dict
     return valid, issues
 
 
+def was_downgraded(issues: list[str]) -> bool:
+    """True when verify_claim downgraded a verdict (avoids string matching in callers)."""
+    return any(DOWNGRADE_MARK in issue for issue in issues)
+
+
+def unverified_copy(claim: Claim, reason: str = "verification failed") -> tuple[Claim, list[str]]:
+    """Safe fallback when verification itself crashes: keep the claim, drop every citation.
+
+    Use as the default of the `_stage` call so an unverified citation can never survive.
+    """
+    safe = claim.model_copy(deep=True)
+    safe.citations = []
+    for check in safe.checks:
+        check.citations = []
+    if safe.verdict is not Verdict.cannot:
+        safe.verdict = Verdict.cannot
+        safe.rubric_label = RubricLabel.cannot
+        safe.confidence = "low"
+    return safe, [reason, f"claim {safe.id}: {DOWNGRADE_MARK}, citations dropped"]
+
+
 def verify_claim(claim: Claim, chunks_by_id: dict) -> tuple[Claim, list[str]]:
-    """Drop invalid citations; a verdict left without evidence is downgraded."""
+    """Return a verified copy: invalid citations dropped, evidence-less verdicts downgraded."""
+    claim = claim.model_copy(deep=True)
     claim.citations, issues = verify_citations(claim.citations, chunks_by_id)
-    checked_checks = []
     for check in claim.checks:
         check.citations, check_issues = verify_citations(check.citations, chunks_by_id)
         issues.extend(f"check {check.name}: {why}" for why in check_issues)
-        checked_checks.append(check)
-    claim.checks = checked_checks
-    if claim.verdict in {Verdict.supported, Verdict.partial, Verdict.not_supported} \
-            and not claim.citations:
+
+    judged_positive = claim.verdict in {Verdict.supported, Verdict.partial, Verdict.not_supported}
+    if judged_positive and not claim.citations:
         claim.verdict = Verdict.cannot
         claim.rubric_label = RubricLabel.cannot
-        claim.evaluation = EvaluationStatus.evaluated  # judged, then failed verification
         claim.confidence = "low"
         note = " [downgraded: no citation survived verification]"
         claim.reasoning = (claim.reasoning + note).strip()
         claim.notes = (claim.notes + note).strip()
-        issues.append(f"claim {claim.id}: verdict downgraded, no verified citation")
+        issues.append(f"claim {claim.id}: {DOWNGRADE_MARK}, no verified citation")
     else:
         has_failed = any(check.status.value == "failed" for check in claim.checks)
         claim.rubric_label = rubric_for(claim.verdict, has_failed)

@@ -46,7 +46,7 @@ def _assert_valid_dossier(out_dir):
     assert all(claim.verdict is Verdict.cannot for claim in dossier.claims)
     assert all(claim.rubric_label.value == "Cannot be assessed"
                for claim in dossier.claims)
-    assert dossier.recommendation is Recommendation.major
+    assert dossier.recommendation is Recommendation.not_determined
     assert dossier.confidence == "low"
     markdown = md_path.read_text(encoding="utf-8")
     for heading in ["## Summary", "## Main claims", "## Evidence check",
