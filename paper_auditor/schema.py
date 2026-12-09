@@ -81,6 +81,30 @@ class EvaluationStatus(str, Enum):
     evaluated = "Evaluated"
 
 
+class TextualSupport(str, Enum):
+    supported = "Supported"
+    partial = "Partially supported"
+    contradicted = "Contradicted"
+    not_found = "Not found"
+    cannot = "Cannot be assessed"
+
+
+class DataValidation(str, Enum):
+    passed = "Passed"
+    failed = "Failed"
+    partial = "Partially passed"
+    not_assessed = "Not assessed"
+    cannot_run = "Cannot be run"
+
+
+class ReproductionStatus(str, Enum):
+    reproduced = "Reproduced"
+    discrepancy = "Discrepancy detected"
+    partial = "Partially reproduced"
+    not_attempted = "Not attempted"
+    not_possible = "Not possible"
+
+
 class GapKind(str, Enum):
     documented = "documented_problem"
     missing = "missing_information"
@@ -207,6 +231,10 @@ class Claim(BaseModel):
     sub_findings: list[SubFinding] = Field(default_factory=list)
     checks: list[Check] = Field(default_factory=list)
     reanalyzed: bool = False  # True only when a value was recomputed from data/
+    textual_support: TextualSupport = TextualSupport.cannot
+    data_validation: DataValidation = DataValidation.not_assessed
+    reproduction: ReproductionStatus = ReproductionStatus.not_attempted
+    verification_reason: str = ""
     verdict: Verdict = Verdict.cannot
     rubric_label: RubricLabel = RubricLabel.cannot
     evaluation: EvaluationStatus = EvaluationStatus.not_evaluated

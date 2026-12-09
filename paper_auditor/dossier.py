@@ -163,7 +163,12 @@ def render_markdown(dossier: Dossier) -> str:
                       f"(verdict: {claim.verdict.value}; "
                       f"`rubric_label`: {claim.rubric_label.value}; "
                       f"confidence: {claim.confidence})", "",
-                      claim.notes or claim.reasoning or "No reasoning recorded.", ""]
+                      claim.notes or claim.reasoning or "No reasoning recorded.", "",
+                      f"- Verification dimensions: textual={claim.textual_support.value}; "
+                      f"data={claim.data_validation.value}; "
+                      f"reproduction={claim.reproduction.value}", ""]
+            if claim.verification_reason:
+                lines += [f"- {claim.verification_reason}", ""]
             if claim.citations:
                 lines.append("**Citations (verified verbatim against the source chunks):**")
                 lines += [_cite_line(citation) for citation in claim.citations]

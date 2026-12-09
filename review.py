@@ -41,6 +41,7 @@ from paper_auditor.ingest.supplements import ingest_supplements
 from paper_auditor.ingest.tables import extract_table_chunks
 from paper_auditor.checks.consistency import run_consistency_checks
 from paper_auditor.checks.numeric import run_checks
+from paper_auditor.verification import apply_verification
 from paper_auditor.schema import (Check, CheckStatus, Chunk, Citation, Claim, Dossier,
                                   EvaluationStatus, Gap, GapKind, Recommendation,
                                   RubricLabel, SubFinding, Verdict, fit_summary)
@@ -357,6 +358,8 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
                     claim.verdict = Verdict.partial
                     claim.confidence = "low"
                     claim.sync_rubric()
+    for claim in claims:  # final overall verdict from the recorded dimensions
+        apply_verification(claim)
 
     # Author questions cover paper-level absences only; parsing limits stay limitations.
     missing: list[str] = []
