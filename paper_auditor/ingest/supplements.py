@@ -8,6 +8,7 @@ absent data.
 from __future__ import annotations
 
 import html
+import json
 import re
 import zipfile
 from pathlib import Path
@@ -16,8 +17,8 @@ from ..schema import Chunk
 from .pdf import _clean, _split_large, extract_pdf_chunks
 
 TABULAR = {".csv", ".tsv", ".xlsx", ".xls"}
-TEXTUAL = {".txt", ".md", ".json", ".rd"}
-BINARY = {".rda", ".rds", ".parquet", ".dta", ".sav", ".npy", ".h5", ".hdf5",
+TEXTUAL = {".txt", ".md", ".rd"}
+BINARY = {".dta", ".sav", ".npy", ".h5", ".hdf5",
           ".zip", ".gz", ".bz2", ".xz", ".tar", ".bam", ".fastq", ".png", ".jpg",
           ".jpeg", ".tif", ".tiff", ".svg", ".eps", ".doc", ".ppt", ".pptx"}
 MAX_ROWS_INLINE = 500
@@ -40,6 +41,41 @@ def _preview(df, limit: int = MAX_ROWS_INLINE) -> str:
         return df.head(limit).to_csv(index=False, sep="|").strip()
     except Exception:
         return df.head(limit).to_string()
+
+
+def _frames_to_chunks(paper_id: str, rel: str, frames: dict) -> tuple[list[Chunk], list[dict]]:
+    """Shared frame -> sheet chunks + rich profile (columns, dtypes, missing)."""
+    chunks: list[Chunk] = []
+    sheet_info = []
+    for sheet, df in frames.items():
+        missing_by_column = {str(col): int(count) for col, count in df.isna().sum().items()
+                             if int(count) > 0}
+        sheet_info.append({
+            "name": sheet, "rows": len(df), "columns": len(df.columns),
+            "column_names": [str(col) for col in df.columns],
+            "dtypes": {str(col): str(dtype) for col, dtype in df.dtypes.items()},
+            "missing": int(df.isna().sum().sum()),
+            "missing_by_column": missing_by_column})
+        base = f"{paper_id}:sheet:{rel}:{_safe(sheet)}"
+        if df.empty:
+            chunks.append(Chunk(id=f"{base}:empty", paper_id=paper_id, kind="sheet",
+                                text=_profile_text(df, sheet), file=rel,
+                                label=f"{rel} [{sheet}] empty"))
+            continue
+        for start in range(0, min(len(df), MAX_ROWS_INLINE), 100):
+            end = min(start + 100, len(df))
+            chunks.append(Chunk(
+                id=f"{base}!A{start + 2}:Z{end + 1}", paper_id=paper_id, kind="sheet",
+                text=f"{_profile_text(df, sheet)}\n{_preview(df.iloc[start:end])}"[:12000],
+                file=rel, label=f"{rel} [{sheet}] rows {start + 1}-{end}",
+                meta={"sheet": sheet, "row_start": start + 1, "row_end": end,
+                      "rows": len(df), "columns": [str(c) for c in df.columns[:80]]}))
+        chunks.append(Chunk(
+            id=f"{paper_id}:file:{rel}:profile:{_safe(sheet)}", paper_id=paper_id,
+            kind="sheet", text=_profile_text(df, sheet), file=rel,
+            label=f"Profile of {rel} [{sheet}]",
+            meta={"profile": True, "sheet": sheet, "rows": len(df)}))
+    return chunks, sheet_info
 
 
 def _xlsx_sheet_names(path: Path) -> list[str]:
@@ -86,30 +122,92 @@ def _tabular(paper_id: str, path: Path, rel: str, size: int
         profile.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
         return chunks, profile
 
-    sheet_info = []
-    for sheet, df in frames.items():
-        sheet_info.append({"name": sheet, "rows": len(df), "columns": len(df.columns)})
-        profile["rows"] += len(df)
-        base = f"{paper_id}:sheet:{rel}:{_safe(sheet)}"
-        if df.empty:
-            chunks.append(Chunk(id=f"{base}:empty", paper_id=paper_id, kind="sheet",
-                                text=_profile_text(df, sheet), file=rel,
-                                label=f"{rel} [{sheet}] empty"))
-            continue
-        for start in range(0, min(len(df), MAX_ROWS_INLINE), 100):
-            end = min(start + 100, len(df))
-            chunks.append(Chunk(
-                id=f"{base}!A{start + 2}:Z{end + 1}", paper_id=paper_id, kind="sheet",
-                text=f"{_profile_text(df, sheet)}\n{_preview(df.iloc[start:end])}"[:12000],
-                file=rel, label=f"{rel} [{sheet}] rows {start + 1}-{end}",
-                meta={"sheet": sheet, "row_start": start + 1, "row_end": end,
-                      "rows": len(df), "columns": [str(c) for c in df.columns[:80]]}))
-        chunks.append(Chunk(
-            id=f"{paper_id}:file:{rel}:profile:{_safe(sheet)}", paper_id=paper_id,
-            kind="sheet", text=_profile_text(df, sheet), file=rel,
-            label=f"Profile of {rel} [{sheet}]",
-            meta={"profile": True, "sheet": sheet, "rows": len(df)}))
+    frame_chunks, sheet_info = _frames_to_chunks(paper_id, rel, frames)
+    chunks.extend(frame_chunks)
     profile["sheets"] = sheet_info
+    profile["rows"] = sum(info["rows"] for info in sheet_info)
+    return chunks, profile
+
+
+def _parquet(paper_id: str, path: Path, rel: str) -> tuple[list[Chunk], dict]:
+    """Parquet via pandas' engine (pyarrow/fastparquet); explicit if unavailable."""
+    import pandas as pd
+
+    profile = {"path": rel, "kind": "parquet", "status": "ingested",
+               "rows": 0, "sheets": [], "error": None}
+    try:
+        frame = pd.read_parquet(path)
+    except ImportError:
+        return [], {**profile, "status": "unreadable",
+                    "reason": "Parquet requires pyarrow or fastparquet, which are not installed; "
+                              "the file was not parsed"}
+    except Exception as exc:
+        return [], {**profile, "status": "unreadable",
+                    "error": f"{type(exc).__name__}: {exc}"}
+    chunks, sheet_info = _frames_to_chunks(paper_id, rel, {path.stem: frame})
+    profile["sheets"] = sheet_info
+    profile["rows"] = sum(info["rows"] for info in sheet_info)
+    return chunks, profile
+
+
+def _json_data(paper_id: str, path: Path, rel: str) -> tuple[list[Chunk], dict]:
+    """JSON: list-of-objects becomes a table; objects/scalars become text chunks."""
+    profile = {"path": rel, "kind": "json", "status": "ingested", "rows": 0,
+               "sheets": [], "error": None}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return [], {**profile, "status": "unreadable",
+                    "error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(data, list) and all(isinstance(item, dict) for item in data):
+        import pandas as pd
+
+        frame = pd.DataFrame(data)
+        chunks, sheet_info = _frames_to_chunks(paper_id, rel, {path.stem or "records": frame})
+        profile["sheets"] = sheet_info
+        profile["rows"] = sum(info["rows"] for info in sheet_info)
+        profile["structure"] = "records"
+        return chunks, profile
+    lines = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True).splitlines() or [""]
+    chunks = []
+    for start in range(0, len(lines), 120):
+        block = lines[start:start + 120]
+        chunks.append(Chunk(
+            id=f"{paper_id}:file:{rel}:L{start + 1}-{start + len(block)}",
+            paper_id=paper_id, kind="supplement", text="\n".join(block)[:12000],
+            file=rel, line_start=start + 1, line_end=start + len(block),
+            label=f"{rel}:L{start + 1}-{start + len(block)}"))
+    profile.update(structure="object" if isinstance(data, dict) else type(data).__name__,
+                   keys=list(data)[:80] if isinstance(data, dict) else [],
+                   lines=len(lines), chars=sum(len(line) for line in lines))
+    return chunks, profile
+
+
+def _rdata(paper_id: str, path: Path, rel: str) -> tuple[list[Chunk], dict]:
+    """R data (.rda/.rds) via optional pyreadr; explicit limitation when absent."""
+    ext = path.suffix.lower().lstrip(".")
+    profile = {"path": rel, "kind": ext, "status": "unreadable", "rows": 0,
+               "sheets": [], "error": None}
+    try:
+        import pyreadr
+    except ImportError:
+        return [], {**profile,
+                    "reason": "R data file not parsed: pyreadr is not installed "
+                              "(optional dependency)"}
+    try:
+        result = pyreadr.read_file(str(path))
+        frames = {}
+        for name, obj in result.items():
+            frame = obj.to_dataframe() if hasattr(obj, "to_dataframe") else None
+            if frame is not None and hasattr(frame, "columns"):
+                frames[str(name)] = frame
+    except Exception as exc:
+        return [], {**profile, "error": f"{type(exc).__name__}: {exc}"}
+    if not frames:
+        return [], {**profile, "reason": "R data file parsed but no tabular object was found"}
+    chunks, sheet_info = _frames_to_chunks(paper_id, rel, frames)
+    profile.update(status="ingested", sheets=sheet_info,
+                   rows=sum(info["rows"] for info in sheet_info))
     return chunks, profile
 
 
@@ -135,7 +233,8 @@ def _text_chunks(paper_id: str, path: Path, rel: str) -> tuple[list[Chunk], dict
             file=rel, line_start=start + 1, line_end=start + len(block),
             label=f"{rel}:L{start + 1}-{start + len(block)}"))
     return chunks, {"path": rel, "kind": path.suffix.lower() or "text",
-                    "status": "ingested", "chars": len(text), "error": None}
+                    "status": "ingested", "chars": len(text), "lines": len(lines),
+                    "error": None}
 
 
 def _one_file(paper_id: str, folder: Path, rel: str, size: int
@@ -160,6 +259,12 @@ def _one_file(paper_id: str, folder: Path, rel: str, size: int
                         "chars": len(text), "error": None}
     if ext in TEXTUAL or (not ext and size <= MAX_TEXT_BYTES):
         return _text_chunks(paper_id, path, rel)
+    if ext == ".parquet":
+        return _parquet(paper_id, path, rel)
+    if ext == ".json":
+        return _json_data(paper_id, path, rel)
+    if ext in {".rda", ".rds"}:
+        return _rdata(paper_id, path, rel)
     if ext in BINARY:
         reason = ("R data file" if ext in {".rda", ".rds"} else
                   "binary/statistical data")

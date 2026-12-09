@@ -126,7 +126,7 @@ compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
   configuración.
 - `prompts/*.md`, `pricing.json`, `THIRD_PARTY.md`: prompts editables, precios y
   licencias de terceros.
-- `tests/`: 75 pruebas, todas con mocks (sin API real).
+- `tests/`: 88 pruebas, todas con mocks (sin API real).
 
 ## Proceso
 
@@ -139,7 +139,10 @@ compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
 2. **Tablas y figuras** (`ingest/tables.py`): captions y rejillas → chunks
    `table{N}`, `fig{N}` y `table_data{N}`.
 3. **Suplementos y datos** (`ingest/supplements.py`): CSV/TSV/XLSX se perfilan con
-   pandas; `.docx` se lee de su ZIP XML; los PDFs reusen el lector de PDF; cada
+   pandas (columnas, dtypes y missing por hoja); JSON (lista de objetos o
+   objeto) se estructura; Parquet y RDA/RDS usan adaptadores opcionales
+   (pyarrow/pyreadr) y sin instalarlos se reportan como no parseados con motivo;
+   `.docx` se lee de su ZIP XML; los PDFs reusan el lector de PDF; cada
    hoja tiene su propio ID. Un archivo ilisible se marca `unreadable` con motivo,
    nunca como dato ausente.
 4. **Código** (`ingest/code.py`): `.py`, `.R`, `.ipynb`, `.sh` → chunks
@@ -336,8 +339,10 @@ limitación, nunca como check fallido ni como problema de los autores.
   en `Front matter`/`Body` y las columnas pueden mezclar párrafos.
 - La extracción de tablas es superficial: captions y rejillas acotadas; una tabla
   del PDF no se vincula automáticamente con su CSV/XLSX.
-- Suplementos binarios se inventarian, no se parsean: `.rda`, `.rds`,
-  `.parquet`, `.dta`, `.sav`; `.xls` requiere `xlrd`; los archivos no se expanden.
+- Suplementos binarios sin motor opcional se inventarian, no se parsean:
+  `.parquet` (pyarrow/fastparquet) y `.rda`/`.rds` (pyreadr) se reportan como
+  no parseados con el motivo; `.dta`, `.sav` siguen sin parsear; `.xls`
+  requiere `xlrd`; los archivos no se expanden.
 - Solo se guardan vistas previas de archivos tabulares grandes; el perfil sí
   registra el número real de filas.
 - `metadata.index_sha1` se calcula sobre los chunks en memoria; el índice no se
