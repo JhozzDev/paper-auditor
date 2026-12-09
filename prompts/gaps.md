@@ -15,6 +15,13 @@ Produce:
   low|medium|high and a justification that cites evidence when a strong call is made.
 - `summary`: at most {{SUMMARY_WORDS}} words in {{LANGUAGE}}.
 
+No claim was recomputed from data unless stated. Internal consistency of the paper
+is not reproduction: never use confidence high without recomputation, and do not
+recommend Accept unless the checked evidence covers the central results. List
+concrete number-level questions for authors (e.g. figures that differ between
+abstract and results, denominators that do not add up) only if the supplied chunks
+show them.
+
 If most claims cannot be assessed, do not claim high confidence. Use Major revision
 when the evidence is thin. Do not repeat every number: focus on the central findings.
 

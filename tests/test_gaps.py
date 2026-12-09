@@ -97,8 +97,40 @@ def test_gaps_majority_cannot_caps_confidence(tmp_path):
         "label": "Minor revision", "confidence": "high", "justification": "Evidence.",
         "citations": [{"chunk_id": chunk.id, "quote": "score predicted diabetes"}]})
     result = _run(tmp_path, FakeStrong([reply]), claims, [chunk])
-    assert result.confidence == "medium"
+    assert result.confidence == "low"
     assert len(result.justification) == 1
+
+
+def test_confidence_never_high_without_recompute(tmp_path):
+    chunk = _chunk()
+    reply = _report(recommendation={
+        "label": "Minor revision", "confidence": "high", "justification": "Evidence.",
+        "citations": [{"chunk_id": chunk.id, "quote": "score predicted diabetes"}]})
+    result = _run(tmp_path, FakeStrong([reply]), [_claim(chunk, Verdict.supported)], [chunk])
+    assert result.confidence != "high"
+    assert result.confidence == "medium"
+
+
+def test_all_supported_without_recompute_not_accept_high(tmp_path):
+    chunk = _chunk()
+    claims = [_claim(chunk, Verdict.supported), _claim(chunk, Verdict.supported)]
+    claims[1].id = "C2"
+    reply = _report(recommendation={"label": "Accept", "confidence": "high",
+                                    "justification": "All supported.", "citations": []})
+    result = _run(tmp_path, FakeStrong([reply]), claims, [chunk])
+    assert result.recommendation is Recommendation.minor
+    assert result.confidence != "high"
+
+
+def test_summary_matches_recommendation(tmp_path):
+    chunk = _chunk()
+    reply = _report(summary="The evidence supports Accept for this paper.",
+                    recommendation={"label": "Accept", "confidence": "high",
+                                    "justification": "Unsupported call.", "citations": []})
+    result = _run(tmp_path, FakeStrong([reply]), [_claim(chunk, Verdict.supported)], [chunk])
+    assert result.recommendation is Recommendation.minor
+    assert "Accept" not in result.summary
+    assert "Minor revision" in result.summary
 
 
 def test_gaps_failure_returns_none(tmp_path):

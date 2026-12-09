@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -10,8 +11,8 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from .llm import LLM, coerce_citation_list, estimate_tokens, simplified_schema
-from .schema import (Check, CheckStatus, Citation, Gap, GapKind, Recommendation,
-                     Verdict, fit_summary)
+from .schema import (Check, CheckStatus, Citation, EvaluationStatus, Gap, GapKind,
+                     Recommendation, Verdict, fit_summary)
 from .verify_citations import verify_citations
 
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "gaps.md"
@@ -118,6 +119,20 @@ class GapReport(BaseModel):
     @classmethod
     def _items(cls, value):
         return [value] if isinstance(value, dict) else (value or [])
+
+
+RECOMMENDATION_LABELS = {Recommendation.accept: "Accept",
+                         Recommendation.minor: "Minor revision",
+                         Recommendation.major: "Major revision",
+                         Recommendation.reject: "Reject"}
+
+
+def _align_summary(text: str, recommendation: Recommendation) -> str:
+    """The summary and the recommendation field always name the same outcome."""
+    for label in RECOMMENDATION_LABELS.values():
+        text = re.sub(rf"\b{re.escape(label)}\b", RECOMMENDATION_LABELS[recommendation],
+                      text, flags=re.IGNORECASE)
+    return text
 
 
 @dataclass
@@ -238,13 +253,23 @@ def assess_gaps(claims, checks: list[Check], inventory: dict, limitations: list[
     confidence = report.recommendation.confidence
     justification, rejected = _verify(report.recommendation.citations, by_id)
     dropped += rejected
-    cannot = sum(claim.verdict is Verdict.cannot for claim in claims)
-    if cannot * 2 > len(claims) and confidence == "high":
+    reanalyzed = any(claim.reanalyzed for claim in claims)
+    weak = sum(1 for claim in claims if claim.verdict is Verdict.cannot
+               or claim.evaluation is not EvaluationStatus.evaluated)
+    all_supported = bool(claims) and all(claim.verdict is Verdict.supported for claim in claims)
+    if not reanalyzed and confidence == "high":
         confidence = "medium"
+    if all_supported and not reanalyzed:
+        confidence = "medium" if confidence == "high" else confidence
+        if recommendation is Recommendation.accept and not justification:
+            recommendation = Recommendation.minor
+    if weak * 2 > len(claims):
+        confidence = "low"
     if recommendation in {Recommendation.accept, Recommendation.reject} and not justification:
         recommendation, confidence = Recommendation.major, "medium"
     elif confidence == "high" and not justification:
         confidence = "medium"
     stats["dropped_citations"] = dropped
+    stats["confidence"] = confidence
     return GapAssessment(gaps, questions, recommendation, confidence, justification,
-                         report.summary, dropped)
+                         _align_summary(report.summary, recommendation), dropped)

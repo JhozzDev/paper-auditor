@@ -213,13 +213,13 @@ def test_judge_records_per_claim_budget(tmp_path):
         "id": "C1", "verdict": "Supported", "confidence": "high", "rationale": "ok",
         "citations": [{"chunk_id": chunk.id, "quote": "x" * 50}]}]})
     fake = FakeClient([reply])
-    client = LLM(_cfg(tmp_path, context_token_budget=400), client_factory=lambda: fake)
+    client = LLM(_cfg(tmp_path, context_token_budget=700), client_factory=lambda: fake)
     result, reason = judge_module.judge([claim], [chunk], client)
     assert reason == "" and "C1" in result
-    assert client.context_usage[0]["tokens"] <= 400
+    assert client.context_usage[0]["tokens"] <= 700
     assert len(client.context_usage[0]["truncated"]) > 0
-    assert client.context_usage[0]["call_estimate_tokens"] <= 400
-    assert client.telemetry[0].tokens_in_estimate <= 400
+    assert client.context_usage[0]["call_estimate_tokens"] <= 700
+    assert client.telemetry[0].tokens_in_estimate <= 700
     assert len(fake.calls) == 1
 
 

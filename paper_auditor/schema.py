@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Literal
-
+from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 Confidence = Literal["low", "medium", "high"]
@@ -22,6 +22,36 @@ ClaimType = Literal["result", "background", "method", "unknown"]
 MAX_SUMMARY_WORDS = 150
 NO_EVIDENCE_LIMITATION = ("No verified citation supports a stronger recommendation; "
                           "the conservative default (Major revision, low confidence) is retained.")
+
+
+
+
+
+class NumericCheckResult(BaseModel):
+    check_id: str
+    claim_id: str | None = None
+    description: str
+    status: Literal[
+        "passed",
+        "failed",
+        "calculated",
+        "not_comparable",
+        "not_available",
+        "error"
+    ]
+    expected: Any = None
+    observed: Any = None
+    difference: float | None = None
+    tolerance: float | None = None
+    source_file: str | None = None
+    source_location: dict[str, Any] = Field(default_factory=dict)
+    explanation: str | None = None
+
+
+class NumericVerification(BaseModel):
+    status: Literal["completed", "not_available", "error"]
+    summary: dict[str, int] = Field(default_factory=dict)
+    checks: list[NumericCheckResult] = Field(default_factory=list)
 
 
 class Verdict(str, Enum):
@@ -102,6 +132,7 @@ class ReportedValue(BaseModel):
     value: str
     unit: str = ""
     context: str = ""
+    comparator: str = ""  # <, <=, =, >, >= when the paper reports a bound
 
 
 class SubFinding(BaseModel):
@@ -175,6 +206,7 @@ class Claim(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     sub_findings: list[SubFinding] = Field(default_factory=list)
     checks: list[Check] = Field(default_factory=list)
+    reanalyzed: bool = False  # True only when a value was recomputed from data/
     verdict: Verdict = Verdict.cannot
     rubric_label: RubricLabel = RubricLabel.cannot
     evaluation: EvaluationStatus = EvaluationStatus.not_evaluated

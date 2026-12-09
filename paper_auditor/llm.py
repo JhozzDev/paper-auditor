@@ -25,6 +25,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PRICING_PATH = REPO_ROOT / "pricing.json"
 MAX_TRANSPORT_ATTEMPTS = 4
 MAX_PARSE_ATTEMPTS = 2  # one repair retry
+OCR_PROMPT = (
+    "Transcribe this page of a scientific paper exactly as printed, preserving numbers, "
+    "symbols, table rows and figure captions. Do not summarize, correct or add anything. "
+    "Return plain text only."
+)
 
 
 def simplified_schema(model: type[BaseModel], strict: bool = False) -> dict[str, Any]:
@@ -233,6 +238,20 @@ class GeminiClient:
         )
         return response.text, response
 
+    async def ocr(self, model: str, png_bytes: bytes, prompt: str,
+                  timeout_s: float) -> tuple[str | None, Any]:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(
+            api_key=self.api_key,
+            http_options=types.HttpOptions(timeout=int(timeout_s * 1000)),
+        )
+        image = types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+        response = await client.aio.models.generate_content(
+            model=model, contents=[image, prompt])
+        return response.text, response
+
 
 class OpenAIClient:
     """Official openai SDK; no SDK import until a real call is made."""
@@ -254,6 +273,23 @@ class OpenAIClient:
                       {"role": "user", "content": user}],
             response_format={"type": "json_schema", "json_schema": {
                 "name": "structured_output", "strict": True, "schema": schema}},
+        )
+        return response.choices[0].message.content, response
+
+    async def ocr(self, model: str, png_bytes: bytes, prompt: str,
+                  timeout_s: float) -> tuple[str | None, Any]:
+        import base64
+
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=self.api_key, timeout=timeout_s, max_retries=0)
+        url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]}],
         )
         return response.choices[0].message.content, response
 
@@ -475,8 +511,58 @@ class LLM:
                          "unknown", False, retries, n429, last)
             return None, last
 
+    async def ocr_page(self, png_bytes: bytes, page_number: int) -> tuple[str | None, str]:
+        """Transcribe one rendered page with the active provider's vision model."""
+        started = time.perf_counter()
+        model = self.cfg.model_fast
+        if not model:
+            reason = "missing model for role fast"
+            self._record("unknown", "ocr", 0, None, started, "unknown", False, 0, 0, reason)
+            return None, reason
+        estimate = max(1, len(png_bytes) // 1024)
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        key = hashlib.sha256(json.dumps(
+            [self.cfg.provider, model, "ocr", OCR_PROMPT, digest], sort_keys=True).encode()).hexdigest()
+        loop = asyncio.get_running_loop()
+        if getattr(self, "_sem_loop", None) is not loop:
+            self._sem, self._sem_loop = asyncio.Semaphore(self.cfg.max_concurrency), loop
+        async with self._sem:
+            cached = self._read_cache(key)
+            if cached is not None:
+                text = cached.get("text") or ""
+                usage = cached.get("usage") or {}
+                self._record(model, "ocr", estimate, usage, started,
+                             _price(model, usage), True, 0, 0, "" if text else "empty cached OCR")
+                return text, "" if text else "empty cached OCR"
+            blocked = await self._limiter.acquire(estimate)
+            if blocked:
+                self._record(model, "ocr", estimate, None, started,
+                             "unknown", False, 0, 0, blocked)
+                return None, blocked
+            try:
+                client = self._client_factory()
+                text, response = await client.ocr(
+                    model=model, png_bytes=png_bytes, prompt=OCR_PROMPT,
+                    timeout_s=self.cfg.llm_timeout_s)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"[:300]
+                self._record(model, "ocr", estimate, None, started,
+                             "unknown", False, 0, 0, reason)
+                return None, reason
+            if not text:
+                reason = "empty OCR response"
+                self._record(model, "ocr", estimate, None, started,
+                             "unknown", False, 0, 0, reason)
+                return None, reason
+            self._write_cache(key, text, response)
+            usage = _usage(response, self.cfg.provider)
+            self._record(model, "ocr", estimate, usage, started,
+                         _price(model, usage), False, 0, 0, "")
+            return text, ""
 
-def write_run_stats(llm: LLM, out_dir: str | Path, degraded_reason: str = "") -> Path:
+
+def write_run_stats(llm: LLM, out_dir: str | Path, degraded_reason: str = "",
+                    extras: dict | None = None) -> Path:
     """Aggregate telemetry for one paper; always written, even when no call happened."""
     target = Path(out_dir)
     target.mkdir(parents=True, exist_ok=True)
@@ -501,6 +587,7 @@ def write_run_stats(llm: LLM, out_dir: str | Path, degraded_reason: str = "") ->
         "raw_failures": llm.raw_failures,
         "calls_detail": calls,
     }
+    report.update(extras or {})
     path = target / "run_stats.json"
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return path

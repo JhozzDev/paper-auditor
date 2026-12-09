@@ -11,9 +11,10 @@ If the evidence is ambiguous, omit the claim.
 Select between 3 and 8 main claims from the chunks below.
 For each claim return: a short paraphrase (`text`), one of the allowed `type` values,
 `source_chunk_ids` naming only listed ids, one literal `quote` of at most 40 words,
-and `reported_values` as a list of {role, value, unit, context}. Use an empty list
-when the claim reports no typed value. Roles: estimate, ci_low, ci_high, p_value,
-n, percent, mean, sd, other.
+and `reported_values` as a list of {role, value, unit, context, comparator}. Use
+an empty list when the claim reports no typed value. Roles: estimate, ci_low,
+ci_high, p_value, n, percent, mean, sd, other. Comparator is one of "", "<",
+"<=", "=", ">", ">=" when the value is a bound; otherwise "".
 
 Priority order: abstract and conclusions first, then results, then introduction and
 discussion, then captions and tables.

@@ -18,7 +18,9 @@ Changes in this version:
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -311,13 +313,73 @@ def _emit(chunks: list[Chunk], paper_id: str, page_no: int, section: str,
         ))
 
 
+def _finalize_page_stats(info: dict) -> None:
+    """Fill the scanned-PDF diagnostics shared by both readers."""
+    stats = info.get("page_stats") or []
+    info["chars_total"] = sum(item["chars"] for item in stats)
+    info["pages_with_text"] = sum(item["chars"] >= 50 for item in stats)
+    info["pages_scanned"] = sum(item["scanned"] for item in stats)
+    pages = max(info.get("pages") or 0, 1)
+    info["scanned"] = (info["pages_scanned"] * 2 > pages
+                       or info["chars_total"] < 200 * pages)
+
+
+def _ocr_pages(doc, info: dict, paper_id: str, kind: str, rel_path: str | None,
+               counts: dict, chunks: list[Chunk], llm, cfg) -> None:
+    """Transcribe rendered pages with the active provider and emit normal chunks."""
+    if not info.get("scanned") or llm is None or not getattr(cfg, "ocr_enabled", False):
+        return
+    candidates = [item["page"] for item in info.get("page_stats", [])]
+    limit = max(1, getattr(cfg, "ocr_max_pages", 12))
+    pages, info["ocr_omitted"] = candidates[:limit], candidates[limit:]
+
+    async def gather():
+        async def one(page_no):
+            pixmap = doc[page_no - 1].get_pixmap(dpi=getattr(cfg, "ocr_dpi", 110))
+            return page_no, await llm.ocr_page(pixmap.tobytes("png"), page_no)
+        return await asyncio.gather(*(one(page_no) for page_no in pages))
+
+    try:
+        results = asyncio.run(gather())
+    except Exception as exc:
+        info["error"] = ((info.get("error") or "") +
+                         f" OCR stage failed: {traceback.format_exc()}").strip()
+        return
+    try:
+        for page_no, (text, reason) in results:
+            if not text:
+                continue
+            info["ocr_pages"].append(page_no)
+            page = doc[page_no - 1]
+            section = "Front matter" if page_no == 1 else "Body"
+            for block in re.split(r"\n\s*\n", text):
+                lines = [line.strip() for line in block.splitlines() if line.strip()]
+                if not lines:
+                    continue
+                if _is_heading(lines[0]):
+                    section = _normalise_heading(lines[0]) or section
+                    lines = lines[1:]
+                if not lines:
+                    continue
+                _emit(chunks, paper_id, page_no, section, "\n".join(lines),
+                      [0.0, 0.0, float(page.rect.width), float(page.rect.height)],
+                      kind, rel_path, counts, "ocr")
+    except Exception:
+        info["error"] = ((info.get("error") or "") +
+                         f" OCR chunking failed: {traceback.format_exc()}").strip()
+    info["ocr_applied"] = bool(info["ocr_pages"])
+
+
 def extract_pdf_chunks(paper_id: str, pdf_path: str | Path, kind: str = "text",
                        rel_path: str | None = None,
-                       max_pages: int | None = None) -> tuple[list[Chunk], dict]:
+                       max_pages: int | None = None,
+                       llm=None, cfg=None) -> tuple[list[Chunk], dict]:
     """Read a PDF. Returns chunks plus diagnostics; never raises on a bad file."""
     path = Path(pdf_path)
     info = {"path": rel_path or path.name, "pages": 0, "pages_read": 0, "truncated": False,
-            "scanned": False, "title": "", "error": None, "reader": None, "chars": 0}
+            "scanned": False, "title": "", "error": None, "reader": None, "chars": 0,
+            "chars_total": 0, "pages_with_text": 0, "pages_scanned": 0,
+            "page_stats": [], "ocr_applied": False, "ocr_pages": [], "ocr_omitted": []}
     try:
         import pymupdf as fitz  # PyMuPDF >= 2.0
     except ImportError:
@@ -326,11 +388,13 @@ def extract_pdf_chunks(paper_id: str, pdf_path: str | Path, kind: str = "text",
         except ImportError:
             fitz = None
     if fitz is not None:
-        return _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz)
+        return _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz,
+                             llm, cfg)
     return _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info)
 
 
-def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tuple[list[Chunk], dict]:
+def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz,
+                  llm=None, cfg=None) -> tuple[list[Chunk], dict]:
     chunks: list[Chunk] = []
     info["reader"] = "pymupdf"
     try:
@@ -367,7 +431,21 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                                 head = f"{head} {span.get('text', '').strip()}".strip()
                         bbox = [round(float(v), 1) for v in line.get("bbox", [])]
                         lines.append((text, size, bold, block_no, bbox, head, all_bold))
-                info["chars"] += sum(len(text) for text, *_ in lines)
+                page_chars = sum(len(text) for text, *_ in lines)
+                info["chars"] += page_chars
+                image_blocks = [block for block in raw.get("blocks", [])
+                                if block.get("type") == 1]
+                page_area = abs(page.rect.width * page.rect.height) or 1
+                large_image = False
+                for block in image_blocks:
+                    box = block.get("bbox") or []
+                    if len(box) < 4:
+                        continue
+                    area = abs(box[2] - box[0]) * abs(box[3] - box[1])
+                    large_image |= area >= 0.3 * page_area
+                info["page_stats"].append(
+                    {"page": page_no, "chars": page_chars, "images": len(image_blocks),
+                     "scanned": page_chars < 50 and large_image})
                 pages.append((page_no, lines))
             info["pages_read"] = len(pages)
 
@@ -489,8 +567,8 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz) -> tupl
                 flush()
                 for sec, text, box, src in buffer:
                     _emit(chunks, paper_id, page_no, sec, text, box, kind, rel_path, counts, src)
-            if info["pages"] and info["chars"] < 50 * info["pages_read"]:
-                info["scanned"] = True
+            _finalize_page_stats(info)
+            _ocr_pages(doc, info, paper_id, kind, rel_path, counts, chunks, llm, cfg)
             chunks = _join_lowercase_continuations(chunks)
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"
@@ -517,6 +595,8 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
                 info["pages_read"] = page_no
                 text = page.extract_text() or ""
                 info["chars"] += len(text)
+                info["page_stats"].append(
+                    {"page": page_no, "chars": len(text), "images": 0, "scanned": False})
                 if not info["title"] and text.strip():
                     info["title"] = text.splitlines()[0].strip()[:200]
                 current: list[str] = []
@@ -535,8 +615,7 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
             meta = getattr(pdf, "metadata", None) or {}
             meta_title = meta.get("Title") or meta.get("title") or ""
             info["title"], info["title_source"] = resolve_title(meta_title, info.get("title", ""))
-            if info["pages"] and info["chars"] < 50 * max(info["pages_read"], 1):
-                info["scanned"] = True
+            _finalize_page_stats(info)
             chunks = _join_lowercase_continuations(chunks)
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"

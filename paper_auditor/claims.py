@@ -356,8 +356,9 @@ class ClaimValue(BaseModel):
     value: str
     unit: str = ""
     context: str = ""
+    comparator: str = ""
 
-    @field_validator("value", "unit", "context", mode="before")
+    @field_validator("value", "unit", "context", "comparator", mode="before")
     @classmethod
     def _text(cls, value):
         return "" if value is None else str(value)
@@ -509,7 +510,8 @@ def extract_claims(chunks: list[Chunk], llm: LLM, limit: int = 8,
                             "chunk_ids": valid})
             continue
         values = [ReportedValue(role=value.role, value=value.value, unit=value.unit,
-                                context=value.context) for value in item.reported_values]
+                                context=value.context, comparator=value.comparator)
+                  for value in item.reported_values]
         # The dossier schema uses coarse claim types; keep the model's finer type in claim_kind.
         coarse = {"effect": "result", "association": "result", "performance": "result",
                   "descriptive": "background", "methodological": "method",

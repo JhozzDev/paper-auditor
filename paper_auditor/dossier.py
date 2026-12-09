@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from .schema import (Check, CheckStatus, Citation, Claim, Dossier, EvaluationStatus, Gap,
@@ -80,6 +81,14 @@ def _justification(claims: list[Claim], checks: list[Check],
     return citations[:3]
 
 
+def _align_summary(summary: str, recommendation: Recommendation) -> str:
+    for label in ("Accept", "Minor revision", "Major revision", "Reject",
+                  "Not determined: no claim was assessed"):
+        summary = re.sub(rf"\b{re.escape(label)}\b", recommendation.value, summary,
+                         flags=re.IGNORECASE)
+    return summary
+
+
 def assemble_dossier(paper_id: str, title: str, claims: list[Claim],
                      data_code_checks: list[Check], gaps: list[Gap],
                      questions: list[str], lang: str = "en",
@@ -95,13 +104,15 @@ def assemble_dossier(paper_id: str, title: str, claims: list[Claim],
     confidence = confidence or auto_confidence
     justification = (justification if justification is not None
                      else _justification(claims, data_code_checks, gaps))
+    if summary:
+        summary = _align_summary(summary, recommendation)
     limitations = list(dict.fromkeys(limitations or []))
     if not justification:
         limitations.append(
             "No verified citation supports a stronger recommendation; the conservative "
             "default (Major revision, low confidence) is retained.")
     llm_info = (metadata or {}).get("llm") or {}
-    judged = bool(llm_info.get("judged") or llm_info.get("llm_claims"))
+    judged = bool(llm_info.get("judged"))
     if lang == "es":
         limitations.append(
             "Veredictos revisados por el juez LLM; las citas fueron verificadas por código."
@@ -169,6 +180,16 @@ def render_markdown(dossier: Dossier) -> str:
                 lines.append(_cite_line(citation))
     else:
         lines.append("- No data or code checks were possible.")
+    lines += ["", "## Verification and reproduction", ""]
+    verification = [check for check in dossier.data_code_check
+                    if check.scope == "verification"]
+    if verification:
+        for check in verification:
+            lines.append(f"- `{check.name}` — **{check.status.value}**: {check.detail}")
+            for citation in check.citations[:2]:
+                lines.append(_cite_line(citation))
+    else:
+        lines.append("- No numeric checks were applicable.")
     if dossier.limitations:
         lines += ["", "**Limitations recorded by the pipeline:**"]
         lines += [f"- {item}" for item in dict.fromkeys(dossier.limitations)]

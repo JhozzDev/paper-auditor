@@ -22,10 +22,12 @@ import hashlib
 import json
 import re
 import sys
+
 import time
 from collections import Counter
 from pathlib import Path
 
+from paper_auditor.schema import NumericVerification
 from paper_auditor.claims import PLACEHOLDER_NOTE, extract_placeholder_claims, extract_claims
 from paper_auditor.config import Config
 from paper_auditor.dossier import assemble_dossier, write_dossier
@@ -37,9 +39,10 @@ from paper_auditor.ingest.index import inventory, main_pdf, text_chunks_from_fol
 from paper_auditor.ingest.pdf import extract_pdf_chunks
 from paper_auditor.ingest.supplements import ingest_supplements
 from paper_auditor.ingest.tables import extract_table_chunks
+from paper_auditor.checks.numeric import run_checks
 from paper_auditor.schema import (Check, CheckStatus, Chunk, Citation, Claim, Dossier,
-                                  Gap, GapKind, Recommendation, RubricLabel, Verdict,
-                                  fit_summary)
+                                  EvaluationStatus, Gap, GapKind, Recommendation,
+                                  RubricLabel, SubFinding, Verdict, fit_summary)
 from paper_auditor.verify_citations import (describe_chunk, unverified_copy, verify_claim,
                                             was_downgraded)
 
@@ -140,6 +143,9 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     paper_id = inv.paper_id
     chunks: list[Chunk] = []
     pdf_info: dict = {}
+    scanned_unread = False
+    llm = LLM(cfg)
+    llm_issues = cfg.llm_issues()
     table_info: dict = {}
     profiles: list[dict] = []
     scripts: list[dict] = []
@@ -150,12 +156,14 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     else:
         pdf_chunks, pdf_info = _stage(
             "pdf_ingest",
-            lambda: extract_pdf_chunks(paper_id, pdf_path, max_pages=cfg.max_pages),
+            lambda: extract_pdf_chunks(paper_id, pdf_path, max_pages=cfg.max_pages,
+                                       llm=llm if not llm_issues else None, cfg=cfg),
             ([], {"error": "pdf ingest failed"}), errors)
         chunks.extend(pdf_chunks)
+        scanned_unread = bool(pdf_info.get("scanned")) and not pdf_info.get("ocr_applied")
         if pdf_info.get("scanned"):
-            limitations.append("PDF appears to contain no extractable text (scanned PDF); "
-                               "OCR was not applied in Phase 1.")
+            limitations.append("PDF has little or no extractable text (scanned); "
+                               "OCR fallback used or unavailable")
         if pdf_info.get("truncated"):
             limitations.append(f"PDF truncated by max_pages: read {pdf_info.get('pages_read')} "
                                f"of {pdf_info.get('pages')} pages.")
@@ -187,8 +195,6 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     title = (pdf_info.get("title") or _title_from_readme(folder)
              or (folder.name if folder.name else paper_id))[:200]
 
-    llm = LLM(cfg)
-    llm_issues = cfg.llm_issues()
     claim_stats: dict = {}
     if llm_issues:
         claim_stats["llm_claims_error"] = "; ".join(llm_issues)
@@ -206,6 +212,8 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
                 "claims_context": claim_stats.get("context") or {}}
     if cfg.claims_only:
         limitations.append("Claims-only mode: verdict judge skipped.")
+    elif scanned_unread:
+        limitations.append("Scanned PDF without OCR text: no verdicts were inferred.")
     elif llm_issues:
         limitations.append(f"LLM judge disabled ({degraded_reason}); Phase 1 verdicts retained.")
     else:
@@ -243,6 +251,12 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
             limitations.append(f"{claim.id}: citation verification downgraded the verdict "
                                "to Cannot be assessed.")
     claims = verified_claims
+    if scanned_unread:
+        for claim in claims:
+            claim.verdict = Verdict.cannot
+            claim.rubric_label = RubricLabel.cannot
+            claim.evaluation = EvaluationStatus.not_evaluated
+            claim.confidence = "low"
     if not claims:
         if extracted_any:
             claims = [_fallback_claim(
@@ -322,6 +336,23 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         name="inventory",
         status=CheckStatus.passed if inv.has_pdf else CheckStatus.cannot_run,
         detail=inventory_detail))
+    numeric_started = time.perf_counter()
+    numeric_checks, checks_by_claim = _stage(
+        "numeric_checks",
+        lambda: run_checks(claims, chunks, cfg.numeric_timeout_s), ([], {}), errors)
+    numeric_elapsed = round(time.perf_counter() - numeric_started, 3)
+    data_checks.extend(numeric_checks)
+    for claim in claims:
+        for check in checks_by_claim.get(claim.id, []):
+            claim.checks.append(check)
+            if check.status is CheckStatus.failed and check.citations:
+                claim.sub_findings.append(SubFinding(
+                    text=f"{check.name}: {check.detail}", citations=check.citations,
+                    contradicted=True))
+                if claim.verdict is Verdict.supported:
+                    claim.verdict = Verdict.partial
+                    claim.confidence = "low"
+                    claim.sync_rubric()
 
     # Author questions cover paper-level absences only; parsing limits stay limitations.
     missing: list[str] = []
@@ -338,8 +369,9 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     limitations.extend(f"Pipeline stage failure: {error}" for error in errors)
     gap_stats: dict = {}
     assessment = None
-    if llm_issues or cfg.claims_only:
-        gap_stats["skipped"] = "; ".join(llm_issues) or "claims-only mode"
+    if llm_issues or cfg.claims_only or scanned_unread:
+        gap_stats["skipped"] = ("; ".join(llm_issues) or "claims-only mode"
+                                if not scanned_unread else "scanned PDF without OCR text")
     else:
         assessment = _stage(
             "gaps",
@@ -358,6 +390,10 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         questions = _stage("questions_fallback", lambda: questions_for_authors(gaps), [], errors)
     else:
         gaps = list(assessment.gaps)
+        gaps += [Gap(kind=GapKind.documented, text=f"{check.name}: {check.detail}",
+                     citations=check.citations)
+                 for check in numeric_checks
+                 if check.status is CheckStatus.failed and check.citations]
         gaps += [gap for gap in _stage("gaps_missing", lambda: build_gaps([], missing), [], errors)
                  if gap.kind is GapKind.missing and gap not in gaps]
         questions = assessment.questions or _stage(
@@ -380,8 +416,18 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         index_digest.update(hashlib.sha1(chunk.text.encode("utf-8")).hexdigest().encode("ascii"))
     inventory_meta = inv.to_dict()
     inventory_meta["folder"] = folder.name  # never leak an absolute path
+    llm_stages = []
+    if llm_meta.get("llm_claims"):
+        llm_stages.append("claims")
+    if llm_meta.get("judged"):
+        llm_stages.append("judge")
+    if assessment is not None:
+        llm_stages.append("gaps")
+    if pdf_info.get("ocr_applied"):
+        llm_stages.append("ocr")
     metadata = {
-        "phase": 1,
+        "phase": 2 if llm_stages else 1,
+        "llm_stages": llm_stages,
         "deterministic": not bool(llm_meta["judged"]),
         "inventory": inventory_meta,
         "pdf": pdf_info,
@@ -425,7 +471,17 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     # Measured after assembly; only the file write is left out.
     dossier.metadata["elapsed_seconds"] = round(time.perf_counter() - started, 3)
     paths = write_dossier(dossier, cfg.out_dir)
-    paths["run_stats"] = str(write_run_stats(llm, cfg.out_dir / paper_id, degraded_reason))
+    numeric_stats = {"numeric_timeout_s": cfg.numeric_timeout_s,
+                     "numeric_elapsed_s": numeric_elapsed,
+                     "numeric_checks": len(numeric_checks),
+                     "numeric_failed": sum(c.status is CheckStatus.failed for c in numeric_checks),
+                     "numeric_cannot_run": sum(c.status is CheckStatus.cannot_run
+                                               for c in numeric_checks),
+                     "ocr_applied": bool(pdf_info.get("ocr_applied")),
+                     "ocr_pages": pdf_info.get("ocr_pages") or [],
+                     "ocr_omitted": pdf_info.get("ocr_omitted") or []}
+    paths["run_stats"] = str(write_run_stats(llm, cfg.out_dir / paper_id,
+                                             degraded_reason, numeric_stats))
     return dossier, paths
 
 

@@ -29,6 +29,13 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
 @dataclass
 class Config:
     """Tunables for ingestion and the judge. Secrets and models come from the env."""
@@ -44,6 +51,10 @@ class Config:
     max_concurrency: int = 2
     llm_timeout_s: float = 90.0
     context_token_budget: int = 6000
+    numeric_timeout_s: float = 20.0
+    ocr_enabled: bool = True
+    ocr_max_pages: int = 12
+    ocr_dpi: int = 110
     cache_dir: Path = Path(".cache/llm")
     rpm_limit: int | None = None
     tpm_limit: int | None = None
@@ -68,6 +79,10 @@ class Config:
             max_concurrency=max(1, _int_env("MAX_CONCURRENCY", 2) or 2),
             llm_timeout_s=_float_env("LLM_TIMEOUT_S", 90.0),
             context_token_budget=max(100, _int_env("CONTEXT_TOKEN_BUDGET", 6000) or 6000),
+            numeric_timeout_s=_float_env("NUMERIC_TIMEOUT_S", 20.0),
+            ocr_enabled=_bool_env("OCR_ENABLED", True),
+            ocr_max_pages=max(1, _int_env("OCR_MAX_PAGES", 12) or 12),
+            ocr_dpi=max(72, _int_env("OCR_DPI", 110) or 110),
             cache_dir=Path(os.environ.get("CACHE_DIR") or ".cache/llm"),
             rpm_limit=_int_env("RPM_LIMIT", None),
             tpm_limit=_int_env("TPM_LIMIT", None),

@@ -179,7 +179,13 @@ so no price is pinned here.
    never allows an Accept/Reject with high confidence and no verified evidence.
    A summary over 150 words is retried once, then safely truncated. Failure falls
    back to the deterministic gaps and recommendation.
-9. **Dossier** (`dossier.py`): assembles the JSON, validates it with pydantic,
+9. **Numeric audit** (`numeric_audit.py`, no LLM): six pure-code checks over the
+   typed `reported_values` (quote traceability, CI order, p/percent ranges,
+   sample size vs data profile, estimates in supplied tables). Every finding
+   cites only chunk ids and literal quotes re-verified by `verify_citations`;
+   missing evidence yields `cannot_run` with the reason, and a failing check is
+   recorded without aborting the review.
+10. **Dossier** (`dossier.py`): assembles the JSON, validates it with pydantic,
    and renders the seven required Markdown sections. The summary is capped at
    150 words by validation.
 
