@@ -1,248 +1,257 @@
-# paper-auditor — Phase 1 (deterministic ingestion)
+# paper-auditor — Fase 2 (auditoría reproducible)
 
-`paper-auditor` is an agent intended to **reproduce** scientific papers rather than
-summarise them: read a paper folder, rebuild each claim with code, compare the
-result with what the authors reported, and mark every claim `Supported`,
-`Partially supported`, `Not supported` or `Cannot be assessed`, with a citation
-that points to an exact chunk of the paper.
+`paper-auditor` no es un resumidor: toma una carpeta con un paper y construye un
+**dossier** en el que cada afirmación principal lleva una cita verificable, un
+veredicto y una recomendación. El objetivo es **reproducir** lo que el paper
+afirma, no repetirlo. Los veredictos posibles son `Supported`,
+`Partially supported`, `Not supported` y `Cannot be assessed`.
 
-**Ingestion is deterministic Phase 1.** An optional LLM judge runs only when the
-active provider's key and both model ids are present in the environment; without
-them there is no model call, no web search and no external fetch. Every run turns an arbitrary paper folder into a
-structured, schema-valid dossier and records what could and could not be read.
-Claims are complete sentences copied from the text, each with a verified citation
-and a section. With no judge, verdicts stay `Cannot be assessed` with
-`evaluation: Not evaluated`. Reanalysis and sandbox execution are not wired.
+La ingesta es determinista. El juez LLM es opcional: solo se activa si están en
+el entorno la clave del proveedor activo y los dos identificadores de modelo. Sin
+ellos no hay llamadas de red y el dossier se degrada a Fase 1 con el motivo en
+`limitations`. Ningún fallo de etapa aborta la revisión.
 
-## Install
+## Instalación
 
 ```bash
 python -m pip install -r requirements.txt
-# or
+# o
 make setup
 ```
 
-Python 3.10+ is required. Tested on Windows/Python 3.12.
+Requiere Python 3.10+. Probado en Windows con Python 3.12.
 
-## Run one paper
+## Ejecución
 
 ```bash
-python review.py path/to/paper_folder --out outputs --lang en
-# --no-llm forces the degraded Phase-1 mode even with a key configured
-# --claims-only uses the LLM for claims but skips the verdict judge
+python review.py ruta/a/la/carpeta --out outputs --lang en
+# --no-llm       fuerza el modo degradado de Fase 1 aunque haya clave configurada
+# --claims-only  usa el LLM para extraer claims pero omite el juez de veredictos
 ```
 
-The folder format is:
+Formato de la carpeta:
 
 ```text
 <paper_folder>/
   paper.pdf
   README.md
-  data/           # optional
-  supplements/    # optional
+  data/           # opcional
+  supplements/    # opcional
 ```
 
-The command always writes:
+`paper_id` es el slug del nombre de la carpeta. La salida siempre es:
 
 ```text
-outputs/<paper_id>/dossier.md
 outputs/<paper_id>/dossier.json
+outputs/<paper_id>/dossier.md
+outputs/<paper_id>/run_stats.json
 ```
 
-`paper_id` is the slugified folder name. If the folder is missing, unreadable or
-has no PDF, the pipeline still writes a valid degraded dossier; it never aborts
-the review because one stage failed.
-
-Run the tests with:
+Si la carpeta no existe, no se puede leer o no tiene PDF, el pipeline igual
+escribe un dossier válido y degradado. Las pruebas:
 
 ```bash
-python -m pytest -q
-# or
+python -m pytest -v
+# o
 make test
 ```
 
-## Environment variables, models and cost
+## Variables de entorno, modelos y costo
 
-Ingestion needs no secrets. The optional judge uses the official `google-genai`
-or `openai` SDK; only the active provider's SDK is imported. Models are **not
-hardcoded**: `MODEL_FAST` and `MODEL_STRONG` must come from the environment. If
-the key or either model is missing, `review.py` reports the reason and produces
-the degraded Phase-1 dossier; `--no-llm` forces that mode. No web search, tools
-or model-side external calls: the model may only name `chunk_id`s and literal
-quotes, which code re-verifies. Any provider error is a limitation, never a
-failed review.
+Las claves **solo** se leen de variables de entorno; no hay `.env` con valores
+reales versionado y los modelos no están hardcodeados. Se importa únicamente el
+SDK del proveedor activo (`google-genai` u `openai`).
 
-| Variable | Default | Meaning |
+| Variable | Valor por defecto | Uso |
 |---|---|---|
-| `PROVIDER` | `gemini` | `gemini` or `openai` |
-| `GEMINI_API_KEY` / `OPENAI_API_KEY` | unset | key for the active provider only |
-| `MODEL_FAST` / `MODEL_STRONG` | unset | model ids for `fast` / `strong` calls |
-| `MAX_CONCURRENCY` | `2` | maximum parallel calls |
-| `LLM_TIMEOUT_S` | `90` | per-call timeout in seconds |
-| `CONTEXT_TOKEN_BUDGET` | `6000` | maximum estimated context tokens per claim; long chunks are truncated |
-| `CACHE_DIR` | `.cache/llm` | disk cache keyed by provider+model+system+user+schema |
-| `RPM_LIMIT` / `TPM_LIMIT` / `RPD_LIMIT` | unset | copy from your provider panel; blank means no local limit |
-| `MAX_CLAIMS` | `8` | maximum number of claims extracted |
-| `MAX_PAGES` | unset | cap pages read from the main PDF (supplements are not capped) |
+| `PROVIDER` | `gemini` | `gemini` u `openai` |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | sin valor | clave del proveedor activo |
+| `MODEL_FAST` / `MODEL_STRONG` | sin valor | modelos para las llamadas `fast` y `strong` |
+| `MAX_CONCURRENCY` | `2` | llamadas LLM en paralelo |
+| `LLM_TIMEOUT_S` | `90` | timeout por llamada |
+| `CONTEXT_TOKEN_BUDGET` | `6000` | máximo de tokens estimados por claim; recorta chunks largos |
+| `CACHE_DIR` | `.cache/llm` | caché en disco por proveedor+modelo+system+user+schema |
+| `RPM_LIMIT` / `TPM_LIMIT` / `RPD_LIMIT` | sin límite local | cópialos del panel de tu proveedor |
+| `MAX_CLAIMS` | `8` | máximo de claims extraídos |
+| `MAX_PAGES` | sin límite | tope de páginas del PDF principal |
+| `NUMERIC_TIMEOUT_S` | `20` | límite de tiempo de la etapa numérica por paper |
+| `OCR_ENABLED` | `true` | activa OCR por visión cuando el PDF esté escaneado |
+| `OCR_MAX_PAGES` | `12` | máximo de páginas enviadas a OCR |
+| `OCR_DPI` | `110` | resolución de renderizado antes del OCR |
 
-Calls use a local token bucket for RPM/TPM and a daily request counter for RPD
-("daily quota reached" degrades the paper), up to 4 attempts with exponential
-jitter on 429/5xx/timeouts, one JSON-repair retry and pydantic validation on
-every response. The disk cache means the same input makes zero provider calls
-the second time. Per-call telemetry (provider, model, tokens in/out/cached,
-latency, cost, cache hit, retries, 429 count) is written to
-`outputs/<id>/run_stats.json`; `metadata.llm` records provider, readiness and
-how many claims were judged.
+Si falta la clave o cualquiera de los dos modelos, `review.py` indica el motivo y
+produce el dossier degradado. No hay búsqueda web ni herramientas del modelo: el
+modelo solo puede nombrar `chunk_id`s y quotes literales, verificadas después por
+código. Cualquier error del proveedor es una limitación, nunca un review fallido.
 
-Each claim is judged in its own call. Its chunks are selected and trimmed to
-`CONTEXT_TOKEN_BUDGET` estimated tokens (the claim statement and template are
-reserved first), so one paper with many large chunks cannot burn the free tier's
-TPM in a single request. Truncation is recorded in
-`metadata.llm.context_truncated`, in the Limitations and in
-`run_stats.json.context_usage`; quotes are still verified against the full
-chunk, never the trimmed copy.
+Las llamadas usan un token bucket local para RPM/TPM y un contador diario para
+RPD («daily quota reached» degrada el paper), hasta 4 intentos con backoff
+exponencial y jitter ante 429/5xx/timeouts, un reintento de reparación JSON y
+validación pydantic en cada respuesta. La caché hace que la misma entrada cueste
+**cero** llamadas la segunda vez.
 
-### Cost and `pricing.json`
+`run_stats.json` guarda por paper: número de llamadas, aciertos de caché,
+reintentos, 429 recibidos, tokens de entrada/salida/caché, costo por llamada,
+`cache_hit`, uso de contexto, `citations_rejected`, `raw_failures` y los
+contadores `numeric_*` y `ocr_*`.
 
-`pricing.json` is editable and ships empty. Add one entry per model:
+### Costo y `pricing.json`
+
+`pricing.json` se entrega vacío y es editable:
 
 ```json
-{"my-model-id": {"input": 0.30, "cached": 0.075, "output": 2.50, "free_tier": false}}
+{"mi-modelo": {"input": 0.30, "cached": 0.075, "output": 2.50, "free_tier": false}}
 ```
 
-Prices are **per 1M tokens**. `free_tier: true`, or a missing model, reports the
-cost as `unknown (free tier)` / `unknown`: the tool never invents a price. To
-estimate the equivalent paid cost, copy the current official rate for the exact
-model from your provider's pricing page into these fields, then compare with
-`tokens_in`, `tokens_cached` and `tokens_out` in `run_stats.json`. Rates change,
-so no price is pinned here.
+Los precios son **por 1M de tokens**. `free_tier: true`, o un modelo ausente,
+hace que el costo se reporte como `unknown (free tier)` u `unknown`: la herramienta
+nunca inventa un precio. Para estimar el equivalente de pago, copia la tarifa
+oficial vigente del modelo exacto desde la página de precios de tu proveedor y
+compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
 
-## Pipeline
+## Estructura del repositorio
 
-0. **Inventory** (`ingest/index.py`): walks the folder, classifies files, detects
-   missing `paper.pdf`, `README.md`, `data/`, `supplements/` and code, and assigns
-   a stable `paper_id` from the folder name.
-1. **PDF ingest** (`ingest/pdf.py`): PyMuPDF text blocks become paragraph chunks
-   with `id`, `paper_id`, `kind`, `text`, `page`, `section`, `label`, `file` and
-   `bbox`. The title is the largest long type on page 1. Section headings are
-   detected from vocabulary, capitalisation, font size, run-in headings
-   (`Discussion. The data...`) and reference lists; each claim keeps the section it
-   came from. Chunk IDs are stable: `paper:p<page>:s<section-slug>:c<n>`. A PDF
-   with almost no extractable text is flagged as scanned; no text is fabricated.
-   pdfplumber is a fallback if PyMuPDF is unavailable.
-2. **Tables and figures** (`ingest/tables.py`): `Table N` / `Figure N` captions
-   become chunks with stable IDs `table{N}` / `fig{N}`; pdfplumber-extracted grid
-   tables become `table_data{N}` chunks.
-3. **Supplements and data** (`ingest/supplements.py`): every file in the folder
-   inventory is considered, wherever it lives. CSV/TSV/XLSX are loaded with pandas
-   and profiled (columns, dtypes, missing cells, row counts) with bounded previews;
-   `.docx` is parsed from its XML zip; PDFs reuse the PDF reader; text files are
-   chunked by line range. Each workbook sheet gets its own IDs
-   (`paper:sheet:<path>:<Sheet>!A2:Z11` for data previews,
-   `paper:file:<path>:profile:<Sheet>` for the profile), empty sheets included.
-   Workbooks over 20 MB are inventoried sheet by sheet without loading all rows.
-   Every file ends as `ingested`, `profiled` or `unreadable` with a reason (`.rda`,
-   `.xls` without `xlrd`, archives, images), so a missing reader is never reported
-   as missing data.
-4. **Code** (`ingest/code.py`): `.py`, `.R`, `.ipynb`, `.sh` files are chunked by
-   `file:L<a>-<b>` windows. Phase 1 never executes them.
-5. **Claims** (`claims.py`): deterministic extraction of complete sentences,
-   ranked by statistical and numeric content. Fragments, caption chunks, table
-   rows and near-duplicates (token Jaccard, plus numeric fingerprint) are rejected
-   and counted. Each claim keeps the original sentence as both statement and
-   quote, its section, its reported values and an `evaluation` status. With an LLM
-   configured, `extract_claims()` instead uses `prompts/claims.md` through
-   `call_json(role="fast")`: only abstract/introduction/results/discussion and
-   caption/table chunks enter the bounded context, 3-8 central claims are returned
-   with typed `reported_values`, and code drops any invented `source_chunk_id` or
-   quote. Any LLM failure falls back to this deterministic extractor. Without a
-   judge, every claim stays `Not evaluated` / `Cannot be assessed`.
-6. **Retrieval + judge** (`retrieve.py`, `judge.py`, optional): BM25 ranks all
-   chunks per claim, with boosts for reported numbers and referenced figure/table
-   ids; the source chunk and referenced figures/tables are always included,
-   tabular evidence is reduced to its profile, and the context respects
-   `CONTEXT_TOKEN_BUDGET`. Verdict requests use `call_json(role="strong")` in
-   parallel under `MAX_CONCURRENCY`, with `prompts/judge.md`. Code re-verifies
-   every citation, downgrades unsupported verdicts to `Cannot be assessed`, caps
-   confidence at medium without reanalysis and maps rubric labels. A provider
-   error is recorded and the claims stay as extracted.
-7. **Verification** (`verify_citations.py`): any citation must name an existing
-   chunk ID and its quote must occur in that chunk after normalising case,
-   whitespace, unicode quotes and dash variants. Invalid citations are deleted;
-   a verdict left without a citation is downgraded to `Cannot be assessed`.
-   Locations are derived by code from the chunk (`p. X, section Y, Table Z` or
-   `file:L<a>-<b>`), never written by a model.
-8. **Gaps and recommendation** (`gaps.py`, optional): one `call_json(role="strong")`
-   receives claims with verdicts, checks, inventory and limitations through
-   `prompts/gaps.md`. Code re-verifies every citation, drops documented problems
-   without one, caps confidence when most claims are `Cannot be assessed`, and
-   never allows an Accept/Reject with high confidence and no verified evidence.
-   A summary over 150 words is retried once, then safely truncated. Failure falls
-   back to the deterministic gaps and recommendation.
-9. **Numeric audit** (`numeric_audit.py`, no LLM): six pure-code checks over the
-   typed `reported_values` (quote traceability, CI order, p/percent ranges,
-   sample size vs data profile, estimates in supplied tables). Every finding
-   cites only chunk ids and literal quotes re-verified by `verify_citations`;
-   missing evidence yields `cannot_run` with the reason, and a failing check is
-   recorded without aborting the review.
-10. **Dossier** (`dossier.py`): assembles the JSON, validates it with pydantic,
-   and renders the seven required Markdown sections. The summary is capped at
-   150 words by validation.
+- `review.py`: orquestador; cada etapa está aislada con `try/except`.
+- `paper_auditor/ingest/`: inventario, PDF (diagnóstico por página y OCR),
+  tablas, suplementos y código.
+- `paper_auditor/claims.py`, `retrieve.py`, `judge.py`, `gaps.py`: extracción de
+  claims, BM25, juez LLM en paralelo y cierre narrativo.
+- `paper_auditor/llm.py`: adaptadores oficiales de Gemini y OpenAI importados de
+  forma diferida, `call_json` / `ocr_page`, limitador, caché, telemetría y costos.
+- `paper_auditor/checks/numeric.py`, `numeric_audit.py`,
+  `numeric_verification.py`, `stage2_verifier.py`: verificación numérica en código
+  puro y una CLI independiente (`python stage2_verifier.py --dossier ... --paper-dir ...`).
+- `paper_auditor/dossier.py`, `schema.py`, `config.py`: contratos, renderer y
+  configuración.
+- `prompts/*.md`, `pricing.json`, `THIRD_PARTY.md`: prompts editables, precios y
+  licencias de terceros.
+- `tests/`: 75 pruebas, todas con mocks (sin API real).
 
-No stage may abort the run: each is wrapped, failures are recorded in
-`metadata.stage_errors` and in the limitations under "Data and code check", and
-the dossier is still written.
+## Proceso
 
-## Anti-fake-citation mechanism
+0. **Inventario** (`ingest/index.py`): clasifica archivos, detecta lo que falta y
+   asigna el `paper_id`.
+1. **PDF** (`ingest/pdf.py`): bloques de texto PyMuPDF → chunks con `id`,
+   `paper_id`, `kind`, `text`, `page`, `section`, `label`, `file` y `bbox`. Los IDs
+   son estables: `paper:p<page>:s<section-slug>:c<n>`. Se registran caracteres,
+   imágenes y estado escaneado por página. pdfplumber es el lector de respaldo.
+2. **Tablas y figuras** (`ingest/tables.py`): captions y rejillas → chunks
+   `table{N}`, `fig{N}` y `table_data{N}`.
+3. **Suplementos y datos** (`ingest/supplements.py`): CSV/TSV/XLSX se perfilan con
+   pandas; `.docx` se lee de su ZIP XML; los PDFs reusen el lector de PDF; cada
+   hoja tiene su propio ID. Un archivo ilisible se marca `unreadable` con motivo,
+   nunca como dato ausente.
+4. **Código** (`ingest/code.py`): `.py`, `.R`, `.ipynb`, `.sh` → chunks
+   `file:L<a>-<b>`. El código nunca se ejecuta.
+5. **Claims** (`claims.py`): con LLM, `prompts/claims.md` + `call_json(role="fast")`
+   devuelve 3–8 claims centrales con `reported_values` tipados; el código descarta
+   `source_chunk_id`s inventados y quotes no literales. Sin LLM se usa el
+   extractor determinista de Fase 1.
+6. **Recuperación + juez** (`retrieve.py`, `judge.py`): BM25 sobre todos los chunks
+   con boost por números e IDs de figura/tabla; siempre se incluye el chunk de
+   origen. `call_json(role="strong")` en paralelo con `prompts/judge.md`; el código
+   re-verifica citas, baja veredictos sin respaldo y limita la confianza.
+7. **Verificación de citas** (`verify_citations.py`): el `chunk_id` debe existir y
+   la quote debe aparecer en el chunk (normalizando caso, espacios, unicode y
+   guiones). Las ubicaciones legibles se derivan por código.
+8. **Auditoría numérica** (`checks/numeric.py` y `numeric_audit.py`, sin LLM): ocho
+   comprobaciones con fórmula y números en `detail`. Los desacuerdos ambiguos son
+   `cannot_run` con «definitions may differ», nunca una acusación a los autores.
+9. **Gaps y recomendación** (`gaps.py`): una llamada `strong` con
+   `prompts/gaps.md`; el código re-verifica citas, separa problemas documentados
+   de información ausente y calibra la confianza.
+10. **Dossier** (`dossier.py`): JSON validado con pydantic y Markdown con las
+    secciones requeridas.
 
-- The only legal citation key is a `chunk_id` that exists in the ingested index.
-- The quote is checked against the cited chunk text by code, with exact or
-  whitespace/case/dash-normalised matching; fabricated quotes are rejected.
-- The readable location is computed from the chunk's page/section/file/line
-  fields, so a model can never invent "page 7, Table 3".
-- If a non-`Cannot be assessed` verdict has no surviving citation, it is
-  downgraded. `tests/test_verify_citations.py` asserts that an invented chunk ID
-  and an invented quote are both rejected.
+## Citas falsas: mecanismo de defensa
 
-## Label mapping
+- La única clave de cita válida es un `chunk_id` presente en el índice ingestado.
+- La quote se compara contra el texto del chunk por código; las inventadas se
+  descartan.
+- La ubicación («p. X, sección Y, Tabla Z») se calcula desde los campos del chunk;
+  el modelo nunca la escribe.
+- Si un veredicto positivo se queda sin citas válidas, baja a `Cannot be assessed`.
 
-The dossier verdict and the competition rubric label are distinct:
+## Mapeo de etiquetas
 
-| Dossier verdict | `rubric_label` |
+| Veredicto del dossier | `rubric_label` |
 |---|---|
 | `Supported` | `Verified` |
 | `Not supported` | `Contradicted` |
 | `Cannot be assessed` | `Cannot be assessed` |
-| `Partially supported` | `Contradicted` if any sub-part was contradicted with evidence; otherwise `Cannot be assessed` |
+| `Partially supported` | `Contradicted` solo si hay una sub-parte contradicha con citas; si no, `Cannot be assessed` |
 
-Judgement rule: missing or ambiguous evidence defaults to `Cannot be assessed`.
-There is no `Verified` without a verified citation and a check/reanalysis.
+Regla: ante evidencia ausente o ambigua, `Cannot be assessed`. No existe
+`Verified` sin cita verificada.
 
-## Dossier sections
+## Secciones del dossier
 
-`outputs/<paper_id>/dossier.md` and `.json` contain exactly:
+`dossier.md` / `dossier.json` contienen:
 
-1. `Summary` (≤150 words, code-validated)
-2. `Main claims` (numbered)
-3. `Evidence check` (per claim: verdict, `rubric_label`, citations, checks)
-4. `Data and code check` (`passed` / `failed` / `cannot_run` / `not_applicable` +
-   reason)
-5. `Reporting gaps` (`Documented problems` | `Missing information`)
-6. `Questions for the authors`
-7. `Recommendation` (`Accept` / `Minor revision` / `Major revision` / `Reject`,
-   confidence `low|medium|high`, cited justification when available)
+1. `Summary` (≤150 palabras, validado por código)
+2. `Main claims`
+3. `Evidence check` (veredicto, `rubric_label`, citas y checks por claim)
+4. `Data and code check` (`passed` / `failed` / `cannot_run` / `not_applicable`)
+5. **Verification and reproduction** (cada check numérico con fórmula, valores y
+   resultado; `passed` significa «internamente consistente», no reproducido)
+6. `Reporting gaps` (`Documented problems` | `Missing information`)
+7. `Questions for the authors`
+8. `Recommendation` (`Accept` / `Minor revision` / `Major revision` / `Reject`,
+   confianza `low|medium|high` y justificación citada cuando aplica)
 
-In Phase 1 the recommendation is conservative by construction: claims have no
-verified evidence, so the default is `Major revision` with `low` confidence.
+El resumen y el campo `recommendation` se generan desde la misma variable para
+que no puedan contradecirse.
 
-## How to run it on the five development papers
+## Verificación numérica
 
-Put each paper in its own folder, e.g. `papers/01_Meigs_2008_Type_2_Diabetes/`,
-with `paper.pdf`, `README.md`, and optional `data/` and `supplements/`. The
-development folders are not distributed with this repository. Then:
+Los checks son genéricos (no hay reglas específicas de un paper ni de un campo):
+
+1. porcentaje vs conteo (`100*n/N`);
+2. suma de partes vs total declarado;
+3. estimación dentro del IC, con simetría logarítmica para OR/RR/HR;
+4. IC vs valor p (`SE=(ln(hi)-ln(lo))/(2*1.96)`, `z=ln(est)/SE`, p con `math.erf`);
+5. medias/desviaciones de dos grupos (t de Welch, aproximación normal);
+6. coherencia texto vs tabla con el mismo contexto;
+7. rangos válidos (p, porcentaje, AUC/C statistic, SD);
+8. comparaciones declaradas («significantly» / «no significant»).
+
+La tolerancia por redondeo es `0.5 * 10^-k` más el error propagado. Un check
+`failed` con citas verificadas añade un `sub_finding` contradicho al claim y un
+problema documentado en gaps. Si el juez había dado `Supported`, el veredicto baja
+a `Partially supported` y la confianza a `low`. Un check `passed` **no** levanta el
+tope de confianza `medium`.
+
+## OCR de páginas escaneadas
+
+Cuando `metadata.pdf.scanned` es verdadero (más del 50 % de las páginas escaneadas
+o menos de 200 caracteres por página), el pipeline intenta OCR con el proveedor
+activo: renderiza cada página a `OCR_DPI`, envía hasta `OCR_MAX_PAGES` páginas en
+paralelo y convierte la transcripción en chunks normales con
+`meta.section_source = "ocr"`. El caché por hash del PNG evita repetir llamadas.
+Si no hay clave, modelo o el OCR falla, el dossier lo dice explícitamente en
+`limitations` y **todos los claims quedan `Cannot be assessed` / `Not evaluated`**.
+
+## Calibración de confianza
+
+`Claim.reanalyzed` existe pero hoy siempre es `False`: no se recalcula nada desde
+`data/`. Por código:
+
+- sin recomputación, la confianza nunca es `high`;
+- si todos los claims son `Supported` y ninguno se recalculó: confianza `medium`
+  como máximo y `Accept` degrada a `Minor revision` salvo justificación citada;
+- si más de la mitad de los claims no está evaluada o es `Cannot be assessed`:
+  confianza `low`;
+- `Accept` o `Reject` exigen al menos una cita verificada en la justificación.
+
+La consistencia interna del paper **no es** reproducción.
+
+## Cómo ejecutar los cinco papers de desarrollo
+
+Cada paper va en su propia carpeta, por ejemplo
+`papers/01_Meigs_2008_Type_2_Diabetes/`, con `paper.pdf`, `README.md` y opcionalmente
+`data/` y `supplements/`. Esas carpetas no se distribuyen con el repositorio.
 
 ```bash
-# one at a time
 python review.py papers/01_Meigs_2008_Type_2_Diabetes --out outputs --lang en
 python review.py papers/02_Cohen_2018_CancerSEEK --out outputs --lang en
 python review.py papers/03_Strittmatter_1993_APOE_Alzheimers --out outputs --lang en
@@ -250,7 +259,7 @@ python review.py papers/04_Parsons_2008_Glioblastoma --out outputs --lang en
 python review.py papers/05_Mathys_2019_Alzheimers_Single_Cell --out outputs --lang en
 ```
 
-or in one loop (PowerShell):
+En PowerShell, en un bucle:
 
 ```powershell
 Get-ChildItem papers -Directory | ForEach-Object {
@@ -258,45 +267,37 @@ Get-ChildItem papers -Directory | ForEach-Object {
 }
 ```
 
-Measure wall time with `Measure-Command { python review.py ... }`. Phase 1 has
-**zero model/token cost**; do not report a dollar cost that was not incurred.
-The value of a real run is the dossier content, `metadata.chunk_count`,
-`metadata.stage_errors`, the scanned-PDF flags, and the missing-material list.
-A collection-level summary CLI is Phase 2 work and is not included.
+Mide el tiempo con `Measure-Command { python review.py ... }`. El costo real
+aparece en `run_stats.json`; no informes un costo que no se haya incurrido.
 
-## Documented failure
+## Fallo documentado
 
 **Paper:** Meigs 2008, *Genotype Score in Addition to Common Risk Factors for
-Prediction of Type 2 Diabetes* (NEJM). **Stage:** claim extraction.
+Prediction of Type 2 Diabetes* (NEJM). **Etapa:** extracción de claims.
 
-The first implementation split sentences with a plain `(?<=[.!?])\s+` pattern.
-Claim C2 therefore ended mid-citation at:
+La primera implementación dividía frases con `(?<=[.!?])\s+` y el claim C2
+terminaba a mitad de una cita:
 
 ```text
 ... the cumulative incidence of diabetes increased significantly with increasing
 score (P<0.001) (Fig.
 ```
 
-`Fig.` was treated as a sentence boundary. The quote was still a literal substring
-of the chunk, so citation verification accepted it: the dossier was schema-valid,
-but the claim was not the authors' complete sentence.
+`Fig.` se trató como final de frase. La quote seguía siendo subcadena literal del
+chunk, así que la verificación la aceptó: el dossier era válido, pero la afirmación
+no era la frase completa del paper.
 
-Fix: one shared splitter (`paper_auditor/text.py`) that keeps `Fig.`, `et al.`,
-initials (`J. B. Meigs`), `www.` and decimals inside the sentence, used by both PDF
-chunking and claim extraction. C2 is now the full sentence from chunk
-`01-meigs-2008-type-2-diabetes:p5:sresults:c1`, ending at
-`... available with the full text of this article at www.nejm.org).`
+Corrección: un único splitter compartido (`paper_auditor/text.py`) que mantiene
+`Fig.`, `et al.`, iniciales (`J. B. Meigs`), `www.` y decimales dentro de la frase.
+C2 termina ahora en `... available with the full text of this article at www.nejm.org).`
 
-Evidence after the fix: all 40 claims from the five papers end in `.`, `?` or `!`,
-none starts mid-sentence, and every quote still verifies against its chunk.
+## Detalles de ejecución (mediciones históricas de Fase 1)
 
-## Run details
+Medido el 2026-12-07 con Python 3.12, PyMuPDF 2.2 y pandas 2.2.3 en Windows.
+**Estas cifras corresponden a Fase 1, sin LLM, sin red y sin costo de tokens**;
+no son el costo de la Fase 2.
 
-Measured on 2026-12-07 with Python 3.12, PyMuPDF 2.2 and pandas 2.2.3 on Windows.
-Phase 1 uses no provider, model, token, network request or external dataset:
-**cost 0 USD**, and wall time is the only runtime metric.
-
-| Paper | Pages | Chunks | Text | Claims | Data files | Section coverage | Wall time |
+| Paper | Páginas | Chunks | Texto | Claims | Archivos de datos | Cobertura de sección | Tiempo |
 |---|---|---|---|---|---|---|---|
 | Meigs 2008 | 12 | 136 | 117 | 8 | 3 | 0.949 | 5.1 s |
 | Cohen 2018 | 7 | 122 | 57 | 8 | 1 | 0.719 | 8.9 s |
@@ -305,40 +306,46 @@ Phase 1 uses no provider, model, token, network request or external dataset:
 | Mathys 2019 | 24 | 383 | 184 | 8 | 11 | 0.967 | 306.7 s |
 | **Total** | **61** | **788** | **462** | **40** | **26** | — | **332.3 s** |
 
-`Data files` counts every file found by the inventory, including unreadable ones.
-`Section coverage` is `metadata.section_coverage`: the share of text chunks with a
-non-front-matter label, so PDFs without headings (Cohen) use the `Body` fallback
-and inflate it. Mathys dominates the runtime because a 22 MB workbook is profiled
-sheet by sheet; wall time varies with disk cache (161–307 s across runs).
-`metadata.stage_errors` is 0 for all five runs. Data checks: 3 `passed`, 2
-`cannot_run` (Parsons `.rda`, Mathys `.xls`); an unparsed file is reported as a
-limitation, not as a failed check or as an author gap.
+`Archivos de datos` cuenta todo lo que encontró el inventario, incluso archivos
+ilegibles. Mathys domina el tiempo porque perfila un workbook de 22 MB hoja por
+hoja; el tiempo varió entre 161 y 307 s según la caché de disco. En esas cinco
+corridas `metadata.stage_errors` fue 0. Un archivo no parseado se reporta como
+limitación, nunca como check fallido ni como problema de los autores.
 
-## Credits
+## Errores y limitaciones documentadas
 
-See [`THIRD_PARTY.md`](THIRD_PARTY.md). PyMuPDF is AGPL-3.0 (commercial license
-available from Artifex); the MIT fallback reader is pdfplumber. This repository is
-MIT-licensed. No paper data, peer reviews or third-party evaluations are bundled.
+- Ningún fallo aborta el review: cada etapa registra errores en
+  `metadata.stage_errors`, `limitations`, `raw_failures`, `status_429`,
+  reintentos y fallback determinista.
+- Sin clave/modelos no se juzga: veredictos `Cannot be assessed` y
+  `evaluation: Not evaluated`. Con LLM se juzgan claims ya extraídos; nunca se
+  recalculan resultados.
+- No hay ejecución de código, recomputación desde `data/` ni acceso a datasets
+  externos. `reanalyzed` siempre es `False`.
+- La detección de secciones es heurística; PDFs sin encabezados (Cohen 2018) caen
+  en `Front matter`/`Body` y las columnas pueden mezclar párrafos.
+- La extracción de tablas es superficial: captions y rejillas acotadas; una tabla
+  del PDF no se vincula automáticamente con su CSV/XLSX.
+- Suplementos binarios se inventarian, no se parsean: `.rda`, `.rds`,
+  `.parquet`, `.dta`, `.sav`; `.xls` requiere `xlrd`; los archivos no se expanden.
+- Solo se guardan vistas previas de archivos tabulares grandes; el perfil sí
+  registra el número real de filas.
+- `metadata.index_sha1` se calcula sobre los chunks en memoria; el índice no se
+  persiste, así que las quotes se reverifican reejecutando el pipeline.
+- `--lang es` localiza el resumen y las notas de fase; gaps, preguntas y notas de
+  claim siguen en inglés.
+- Desacuerdos numéricos con definiciones ambiguas → `cannot_run`
+  («definitions may differ»), no `failed`.
+- OCR: máximo 12 páginas por defecto, 110 DPI, consume la misma cuota; las
+  páginas omitidas se registran en `ocr_omitted`.
+- `pricing.json` vacío → costo `unknown`; nunca se estima un precio.
+- No hay resumen entre papers ni detección de conflictos cruzados.
+- No introduzcas PII ni datos confidenciales: la herramienta no está validada
+  para eso.
 
-## Known limitations (Phase 1)
+## Créditos
 
-- Without a key no claim is judged: verdicts are `Cannot be assessed` with
-  `evaluation: Not evaluated`. With a key the LLM judges the extracted claims;
-  it never recomputes results or executes code.
-- No code execution, no recomputation and no external dataset access.
-- No OCR: scanned PDFs are flagged, not read.
-- Section detection is heuristic. PDFs without headings (the Cohen 2018 PDF) fall
-  back to `Front matter`/`Body`; two-column layouts can merge paragraphs.
-- Table extraction is shallow: captions and bounded grids become chunks, but a PDF
-  table is not linked to its CSV/XLSX and numbers are not compared.
-- Binary supplements are reported, not parsed: `.rda`, `.rds`, `.parquet`, `.dta`,
-  `.sav`; `.xls` needs `xlrd`; archives are not expanded.
-- Only inline previews of large tabular files are stored as chunks; the profile
-  reports the true row count.
-- The chunk index is hashed into `metadata.index_sha1` but not persisted, so quotes
-  can only be re-checked by re-running the pipeline.
-- `--lang es` localises the summary and the Phase-1 note only; gaps, questions and
-  claim notes remain English.
-- No collection summary and no cross-paper conflict detection yet.
-- Do not feed the tool PII or confidential data; it is not designed or validated
-  for that.
+Ver [`THIRD_PARTY.md`](THIRD_PARTY.md). PyMuPDF es AGPL-3.0 (hay licencia
+comercial de Artifex); el lector alternativo bajo licencia MIT es pdfplumber.
+Este repositorio es MIT. No se distribuyen papers, reseñas de pares ni
+evaluaciones de terceros.
