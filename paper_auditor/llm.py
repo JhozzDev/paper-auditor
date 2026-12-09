@@ -166,7 +166,7 @@ def _price(model: str, usage: dict[str, int]) -> str:
     if not isinstance(entry, dict):
         return "unknown"
     if entry.get("free_tier"):
-        return "unknown (free tier)"
+        return "0.000000 (free tier)"  # incurred cost on the free tier is zero
     try:
         amount = (float(entry["input"]) * usage.get("tokens_in", 0)
                   + float(entry.get("cached", 0)) * usage.get("tokens_cached", 0)
@@ -174,6 +174,11 @@ def _price(model: str, usage: dict[str, int]) -> str:
     except (KeyError, TypeError, ValueError):
         return "unknown"
     return f"{amount:.6f}"
+
+
+def _zero_cost(model: str) -> str:
+    """Cost of a failed call with a known model: zero tokens were consumed."""
+    return _price(model, {"tokens_in": 0, "tokens_cached": 0, "tokens_out": 0})
 
 
 def _status(exc: Exception) -> int | str | None:
@@ -455,7 +460,7 @@ class LLM:
                 client = self._client_factory()
             except Exception as exc:
                 reason = f"LLM client unavailable: {type(exc).__name__}: {exc}"
-                self._record(model, role, estimate, None, started, "unknown", False, 0, 0, reason)
+                self._record(model, role, estimate, None, started, _zero_cost(model), False, 0, 0, reason)
                 return None, reason
 
             retries = n429 = 0
@@ -469,7 +474,7 @@ class LLM:
                     blocked = await self._limiter.acquire(estimate)
                     if blocked:
                         self._record(model, role, estimate, None, started,
-                                     "unknown", False, retries, n429, blocked)
+                                     _zero_cost(model), False, retries, n429, blocked)
                         return None, blocked
                     try:
                         text, response = await client.complete(
@@ -481,7 +486,7 @@ class LLM:
                         if status == 429 and re.search(r"PerDay|per day", str(exc), re.I):
                             last = f"daily quota reached (provider): {exc}"[:400]
                             self._record(model, role, estimate, None, started,
-                                         "unknown", False, retries, n429, last)
+                                         _zero_cost(model), False, retries, n429, last)
                             return None, last
                         if status in {429, "timeout"} or (isinstance(status, int) and 500 <= status < 600):
                             if attempt + 1 < MAX_TRANSPORT_ATTEMPTS:
@@ -493,7 +498,7 @@ class LLM:
                                 continue
                         last = f"{type(exc).__name__}: {exc}"[:300]
                         self._record(model, role, estimate, None, started,
-                                     "unknown", False, retries, n429, last)
+                                     _zero_cost(model), False, retries, n429, last)
                         return None, last
                     obj, reason = self._validate(text, schema_model)
                     if obj is not None:
@@ -508,7 +513,7 @@ class LLM:
                                               "raw": (text or "")[:4000]})
                     break  # valid JSON transport, bad shape -> one repair attempt
             self._record(model, role, estimate, None, started,
-                         "unknown", False, retries, n429, last)
+                         _zero_cost(model), False, retries, n429, last)
             return None, last
 
     async def ocr_page(self, png_bytes: bytes, page_number: int) -> tuple[str | None, str]:
@@ -537,7 +542,7 @@ class LLM:
             blocked = await self._limiter.acquire(estimate)
             if blocked:
                 self._record(model, "ocr", estimate, None, started,
-                             "unknown", False, 0, 0, blocked)
+                             _zero_cost(model), False, 0, 0, blocked)
                 return None, blocked
             try:
                 client = self._client_factory()
@@ -547,12 +552,12 @@ class LLM:
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"[:300]
                 self._record(model, "ocr", estimate, None, started,
-                             "unknown", False, 0, 0, reason)
+                             _zero_cost(model), False, 0, 0, reason)
                 return None, reason
             if not text:
                 reason = "empty OCR response"
                 self._record(model, "ocr", estimate, None, started,
-                             "unknown", False, 0, 0, reason)
+                             _zero_cost(model), False, 0, 0, reason)
                 return None, reason
             self._write_cache(key, text, response)
             usage = _usage(response, self.cfg.provider)

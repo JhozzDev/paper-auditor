@@ -44,6 +44,25 @@ def test_recompute_gate_skips_datasets_without_roles(tmp_path):
     assert checks == [] and indexed == {}
 
 
+def test_price_free_tier_is_zero_and_paid_equivalent_computes(tmp_path, monkeypatch):
+    import json as _json
+
+    import paper_auditor.llm as llm_mod
+
+    pricing = tmp_path / "pricing.json"
+    pricing.write_text(_json.dumps({
+        "gemini-3.5-flash-lite": {"input": 0.30, "cached": 0.03, "output": 2.50,
+                                  "free_tier": True},
+        "gemini-3.5-flash": {"input": 1.50, "cached": 0.15, "output": 9.00,
+                             "free_tier": False}}), encoding="utf-8")
+    monkeypatch.setattr(llm_mod, "PRICING_PATH", pricing)
+    usage = {"tokens_in": 1_000_000, "tokens_cached": 0, "tokens_out": 1_000_000}
+    assert llm_mod._price("gemini-3.5-flash-lite", usage) == "0.000000 (free tier)"
+    assert llm_mod._price("gemini-3.5-flash", usage) == "10.500000"
+    assert llm_mod._zero_cost("gemini-3.5-flash-lite") == "0.000000 (free tier)"
+    assert llm_mod._price("missing-model", usage) == "unknown"
+
+
 def test_retrieve_cache_returns_identical_context():
     chunks = [Chunk(id=f"demo:p{i}:c1", paper_id="demo", kind="text",
                     text=f"The alpha result number {i} was reported in section {i}.",

@@ -97,15 +97,14 @@ contadores `numeric_*` y `ocr_*`.
 
 ### Costo y `pricing.json`
 
-`pricing.json` se entrega vacío y es editable:
-
-```json
-{"mi-modelo": {"input": 0.30, "cached": 0.075, "output": 2.50, "free_tier": false}}
-```
-
-Los precios son **por 1M de tokens**. `free_tier: true`, o un modelo ausente,
-hace que el costo se reporte como `unknown (free tier)` u `unknown`: la herramienta
-nunca inventa un precio. Para estimar el equivalente de pago, copia la tarifa
+`pricing.json` trae los precios oficiales de AI Studio para los modelos del
+autor (`gemini-3.5-flash-lite`: $0.30/$0.03/$2.50 y `gemini-3.5-flash`:
+$1.50/$0.15/$9.00 por 1M de tokens in/cached/out), con `free_tier: true`
+porque la clave usada es de la cuota gratuita: el costo incurrido se reporta
+como `0.000000 (free tier)` y `free_tier: yes`. Pon `free_tier: false` en un
+modelo para ver el equivalente de pago con esos mismos precios. Un modelo
+ausente de `pricing.json` sigue reportando `unknown`: la herramienta nunca
+inventa un precio. Para estimar el equivalente de pago, copia la tarifa
 oficial vigente del modelo exacto desde la página de precios de tu proveedor y
 compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
 
