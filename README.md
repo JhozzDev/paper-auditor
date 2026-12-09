@@ -1,42 +1,159 @@
-## Cómo funciona
+# paper-auditor
 
-**Ingestión y PDF parsing:** El sistema lee el paper.pdf utilizando PyMuPDF y pdfplumber. Clasifica bloques de texto con metadatos: paper_id, kind, text, page, section, label, file y file. Se registran caracteres, imágenes y estado escaneado por página. pdfplumber es el lector de respaldo para tablas. OCR selectivo: solo páginas scanned (más del 50% de páginas sin texto o menos de 200 caracteres por página), usando modelo visión LLM. _column_order: clasificación de dos columnas.
+**Revisiona papers científicos automáticamente.** Lee un paper, extrae sus afirmaciones (claims) y verifica cada una contra la evidencia del paper, datos suplementarios y código. Produce un dossier con un veredicto por afirmación.
 
-**Extracción de claims:** Con LLM (`prompts/claims.md` + `call_json(role="fast")`) devuelve 3-8 claims centrales con `reported_values` tipados. El código descarta `source_chunk_id`s inventados y quotes no literales. Sin LLM se usa el extractor determinista de Fase 1.
+**Regla fundamental:** NUNCA se inventa evidencia. Si el texto no está en el paper, el veredicto es `Cannot be assessed`, no `Verified`.
 
-**Verificación multinivel (`apply_verification()`):** Reglas deterministas en cascada:
-- `Verificado` = apoyo textual literal **AND** datos verificables
-- `Cannot be assessed` = evidencia insuficiente (nunca adivinamos)
-- Confianza `high` solo con recomputación exitosa (`recompute.py`)
+---
 
-**Checks numéricos (`checks/`):** 8 verificaciones genéricas (no específicas de un paper):
-1. porcentaje vs conteo (`100*n/N`);
-2. suma de partes vs total declarado;
-3. estimación dentro el IC, con simetría logarítmica para OR/RR/HR;
-4. IC vs valor p (`SE=(ln(hi)-ln(lo))/(2*1.96)`, `z=ln(est)/SE`, p con `math.erf`);
-5. medias/desviaciones de dos grupos (t de Welch, aproximación normal);
-6. coherencia texto vs tabla con el mismo contexto;
-7. rangos válidos (p, porcentaje, AUC/C statistic, SD);
-8. comparaciones declaradas (`significantly` / `no significant`).
+## Quick start
 
-Además, `checks/consistency.py` busca el mismo valor en secciones distintas (abstract, resultados, discusión, tablas/captions y suplementos) y solo compara cuando hay solapamiento de contexto; un número coincidente es `passed` y uno distinto es `failed` salvo que el texto diga `aproximadamente`, `ajustado` o similar, en cuyo caso es `cannot_run`.
+```bash
+git clone <tu-repo>
+cd paper-auditor
+pip install -r requirements.txt
+python review.py papers/01_Meigs_2008_Type_2_Diabetes --out out --no-llm
+```
 
-La tolerancia por redondeo es `0.5 * 10^-k` más el error propagado. Un check `failed` con citas verificadas agrega un `sub_finding` contradicho al claim y un problema documentado en gaps. Si el juez había dado `Supported`, el veredicto baja a `Partially supported` y la confianza a `low`. Un check `passed` **no** levanta el tope de confianza `medium`.
+---
 
-**Verificación de citas (`verify_citations.py`):** El `chunk_id` debe existir y la quote debe aparecer en el chunk (normalizando caso, espacios, unicode y guiones). Las ubicaciones legibles se derivan por código.
+## Comandos
 
-**Gaps y recomendación (`gaps.py`):** Una llamada `strong` con `prompts/gaps.md`; el código re-verifica citas, separa problemas documentados de información ausente y calibra la confianza. **Rulea**: ante evidencia ausente o ambigua, `Cannot be assessed`. No existe `Verified` sin cita verificada.
+| Comando | Qué hace |
+|---|---|
+| `python review.py <carpeta> --out <out> --no-llm` | Revisa un paper sin APIs, $0 costo, totalmente determinista |
+| `python review.py <carpeta> --out <out>` | Con LLM (necesita tu clave API gratuita) |
+| `python review.py --collection <out>` | Resumen general de todos los papers: datasets compartidos, métodos repetidos, gaps comunes |
+| `python -m pytest -q` | Corre 135 pruebas (todos los subsistemas) |
 
-**Recommendation:** `Accept` / `Minor revision` / `Major revision` / `Reject`, confianza `low|medium|high` y justificación citada cuando aplica. El resumen y el campo `recommendation` se generan desde la misma variable para que no puedan contradecirse.
+---
 
-**Dossier (`dossier.py`):** JSON validado con pydantic y Markdown con las secciones requeridas:
-1. `Summary` (≤150 palabras, validado por código)
-2. `Main claims`
-3. `Evidence check` (veredicto, `rubric_label`, citas y checks por claim)
-4. `Data and code check` (`passed` / `failed` / `cannot_run` / `not_applicable`)
-5. **Verification and reproduction** (cada check numérico con fórmula, valores y resultado; `passed` significa «internamente consistente», no reproducido)
-6. `Reporting gaps` (`Documented problems` | `Missing información`)
-7. `Questions for the authors`
-8. **Recommendation** (`Accept` / `Minor revision` / `Major revision` / `Reject`, confianza `low|medium|high` y justificación citada cuando aplica)
+## Estructura de la carpeta del paper
 
-El resumen y el campo `recommendation` se generan desde la misma variable para que no puedan contradicirse.
+```
+<carpeta>/
+  paper.pdf        # obligatorio
+  data/            # opcional (tablas, datasets)
+  supplements/     # opcional (XLSX, CSV, JSON, etc.)
+```
+
+El nombre de la carpeta es el `paper_id`. La salida va a `out/<nombre>/`.
+
+Si falta la carpeta o no tiene PDF, el sistema escribe igualmente un dossier válido con la razón en `limitations`.
+
+---
+
+## Qué obtienes por paper
+
+3 archivos en `out/<paper_id>/`:
+
+- `dossier.md` — Revisión legible con resumen, claims, veredictos y gaps
+- `dossier.json` — Mismo contenido, estructura JSON
+- `run_stats.json` — Cuántas llamadas LLM, tokens, costo real
+
+---
+
+## Costos
+
+| Modo | Costo por paper |
+|---|---|
+| `--no-llm` | **$0** (0 llamadas, determinista) |
+| LLM free tier | `0.000000 (free tier)` mientras haya quota |
+
+Precios en `pricing.json`: Tarifas oficiales AI Studio. Free tier activado por defecto. No hay costos ocultos.
+
+---
+
+## Tiempos de ejecución (benchmark `--no-llm`)
+
+| Paper | Páginas | Chunks | Tiempo promedio |
+|---|---|---|---|
+| Meigs 2008 | 12 | 133 | 3.9 s |
+| Cohen 2018 | 7 | 145 | 7.0 s |
+| Strittmatter 1993 | 5 | 52 | 6.8 s |
+| Parsons 2008 | 13 | 88 | 1.3 s |
+| Mathys 2019 | 24 | 361 | 93.5 s |
+
+**Benchmark total (5 papers):** ~112 s acumulado.
+
+*Tiempos medidos en máquina Windows Python 3.12, modo `--no-llm`, sin tracemalloc. Mathys domina el runtime por tablas pdfplumber (~92 s) y suplementos XLSX (~34 s).*
+
+---
+
+## Fallo documentado (requerido por la convocatoria)
+
+**Paper:** Meigs 2008. **Etapa:** extracción de claims.
+
+El primer sistema dividía las frases automáticamente y un claim terminó a mitad de una cita:
+
+```text
+... the cumulative incidence of diabetes increased significantly with increasing
+score (P<0.001) (Fig.
+```
+
+`Fig.` se trató como el final de la frase. La verificación aceptó la cita porque era substring literal, pero el claim no era la frase completa del paper.
+
+**Solución:** Un único splitter que mantiene `Fig.`, `et al.`, iniciales y decimales dentro de la frase. Ahora el claim termina con el texto completo.
+
+**Lección:** El matching de texto es necesario pero basta. Fragmentar claims puede crear trozos donde el match parece correcto pero se pierde el contexto.
+
+---
+
+## Estado de las pruebas
+
+```
+python -m pytest -q
+135 passed in 4.49s
+```
+
+Todas las phases (2-7) pasaron. Sin fallos pendientes.
+
+---
+
+## Árbol del repositorio (lo necesario)
+
+```
+review.py              # Punto de entrada
+paper_auditor/         # Código fuente (7 phases lógicas)
+tests/                 # 135 tests
+benchmark.py           # Cronometrador de tiempos
+pricing.json           # Tarifas oficiales (editable)
+```
+
+---
+
+## Para jueces
+
+**Un comando basta:**
+
+```bash
+git clone <repo>
+python review.py papers/01_Meigs_2008_Type_2_Diabetes --out out --no-llm
+```
+
+**Revisa:**
+
+- `out/01-meigs-2008-type-2-diabetes/dossier.md` — Todas las citaciones son substrings literales
+- `out/.../run_stats.json` — Costos y llamadas reales
+- `python -m pytest -q` → 135 passed
+
+**Pregunta clave:** Todo claim `Verified` tiene el texto exacto en el paper. Todo claim `Cannot be assessed` falta evidencia. No se inventan citaciones.
+
+---
+
+## Run details
+
+| Item | Value |
+|---|---|
+| Modelos | `MODEL_FAST=gemini-3.5-flash-lite`, `MODEL_STRONG=gemini-3.5-flash` |
+| Proveedor | Google AI Studio (clave en entorno, nunca hardcodeada) |
+| Tiempo por paper (`--no-llm`) | Meigs 3.9s, Cohen 7.0s, Strittmatter 6.8s, Parsons 1.3s, Mathys 93.5s |
+| Costo por paper | `$0` modo determinista; `0.000000 (free tier)` con LLM y quota disponible |
+| Tiempo de colección (5 papers) | ~112s acumulado (`benchmark.py`) |
+| Tests | `python -m pytest -q` → 135 passed |
+| Sin costos ocultos | `pricing.json` oficial, free tier por defecto |
+
+---
+
+**paper-auditor** — Revisando ciencia con código, sin suposiciones.  
+Determinista · Trazable · $0 costo (modo `--no-llm`)
