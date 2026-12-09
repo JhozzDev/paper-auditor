@@ -34,6 +34,27 @@ def _tabular_text(chunk: Chunk) -> str:
     return chunk.text
 
 
+_CORPUS_CACHE: dict = {}
+
+
+def _bm25(chunks: list[Chunk], corpus: list[str]):
+    """Single-entry cache: judge() retrieves once per claim over the same corpus."""
+    import hashlib
+
+    digest = hashlib.sha1()
+    for chunk, text in zip(chunks, corpus):
+        digest.update(chunk.id.encode("utf-8"))
+        digest.update(str(len(text)).encode("ascii"))
+        digest.update(text[:60].encode("utf-8", "ignore"))
+    key = digest.hexdigest()
+    cached = _CORPUS_CACHE.get("entry")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    model = BM25Okapi([_tokens(text) for text in corpus]) if chunks else None
+    _CORPUS_CACHE["entry"] = (key, model)
+    return model
+
+
 def _fits(text: str, room: int) -> tuple[str, bool]:
     limit = max(0, 4 * room - 3)
     if len(text) <= limit:
@@ -48,12 +69,12 @@ def retrieve(claim: Claim, chunks: list[Chunk], budget: int,
     statement_tokens = estimate_tokens(claim.statement)
     available = max(1, budget - statement_tokens - 64)
     corpus = [_tabular_text(chunk) for chunk in chunks]
-    tokenised = [_tokens(text) for text in corpus]
     query = _tokens(claim.statement)
     scores = [0.0] * len(chunks)
-    if chunks and any(tokenised):
-        bm25 = BM25Okapi(tokenised)
-        scores = [float(score) for score in bm25.get_scores(query)]
+    if chunks and any(corpus):
+        model = _bm25(chunks, corpus)
+        if model is not None:
+            scores = [float(score) for score in model.get_scores(query)]
     claim_numbers = _numbers(claim.statement)
     for value in claim.reported_values:
         claim_numbers |= _numbers(value)

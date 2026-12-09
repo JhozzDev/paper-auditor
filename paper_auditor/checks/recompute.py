@@ -51,6 +51,9 @@ def run_recompute_checks(claims: list[Claim], chunks: list[Chunk], folder,
     """Recompute mean/sd/n per claim from supplied tabular data, when unambiguous."""
     folder = Path(folder)
     by_id = {chunk.id: chunk for chunk in chunks}
+    if not any(value.role in ROLES and value.context
+               for claim in claims for value in claim.values):
+        return [], {}  # nothing recomputable: do not re-read every dataset
     entries = []
     if files:
         entries = [(str(item.get("path", "")), int(item.get("size", 0)))
