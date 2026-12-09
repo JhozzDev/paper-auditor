@@ -55,6 +55,8 @@ class Config:
     ocr_enabled: bool = True
     ocr_max_pages: int = 12
     ocr_dpi: int = 110
+    allow_code_execution: bool = False  # opt-in: untrusted code never runs by default
+    code_exec_timeout_s: float = 120.0
     cache_dir: Path = Path(".cache/llm")
     rpm_limit: int | None = None
     tpm_limit: int | None = None
@@ -83,6 +85,8 @@ class Config:
             ocr_enabled=_bool_env("OCR_ENABLED", True),
             ocr_max_pages=max(1, _int_env("OCR_MAX_PAGES", 12) or 12),
             ocr_dpi=max(72, _int_env("OCR_DPI", 110) or 110),
+            allow_code_execution=_bool_env("ALLOW_CODE_EXECUTION", False),
+            code_exec_timeout_s=_float_env("CODE_EXEC_TIMEOUT_S", 120.0),
             cache_dir=Path(os.environ.get("CACHE_DIR") or ".cache/llm"),
             rpm_limit=_int_env("RPM_LIMIT", None),
             tpm_limit=_int_env("TPM_LIMIT", None),

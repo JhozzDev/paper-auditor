@@ -42,6 +42,13 @@ def _tol(decimals: int) -> float:
     return 0.5 * 10 ** (-decimals)
 
 
+def _ci_z(text: str) -> tuple[float, int]:
+    """z for the CI level actually stated in the paper (default 95% -> 1.96)."""
+    match = re.search(r"(\d{2,3})\s*%\s*(?:confidence interval|\bCI\b)", text, re.IGNORECASE)
+    level = int(match.group(1)) if match else 95
+    return {90: 1.645, 95: 1.96, 99: 2.576}.get(level, 1.96), level
+
+
 def _phi(z: float) -> float:
     return 0.5 * (1.0 + math.erf(abs(z) / math.sqrt(2.0)))
 
@@ -206,14 +213,15 @@ def _ci_p(claim: Claim, by_id: dict) -> list[Check]:
     if ratio and (point[0] <= 0 or lo[0] <= 0 or hi[0] <= 0):
         return [_make("ci_vs_p_value", claim, cites, CheckStatus.cannot_run,
                       "definitions may differ: ratio bounds must be positive")]
+    z_level, ci_level = _ci_z(text + " " + claim.statement)
     if ratio:
-        se = (math.log(hi[0]) - math.log(lo[0])) / (2.0 * 1.96)
+        se = (math.log(hi[0]) - math.log(lo[0])) / (2.0 * z_level)
         z = math.log(point[0]) / se if se else 0.0
-        formula = "SE=(ln(hi)-ln(lo))/(2*1.96); z=ln(est)/SE; p=2*(1-Phi(|z|))"
+        formula = f"SE=(ln(hi)-ln(lo))/(2*{z_level:g}); z=ln(est)/SE; p=2*(1-Phi(|z|))"
     else:
-        se = (hi[0] - lo[0]) / (2.0 * 1.96)
+        se = (hi[0] - lo[0]) / (2.0 * z_level)
         z = point[0] / se if se else 0.0
-        formula = "SE=(hi-lo)/(2*1.96); z=est/SE; p=2*(1-Phi(|z|))"
+        formula = f"SE=(hi-lo)/(2*{z_level:g}); z=est/SE; p=2*(1-Phi(|z|))"
     if se <= 0:
         return [_make("ci_vs_p_value", claim, cites, CheckStatus.cannot_run,
                       "definitions may differ: non-positive standard error")]
@@ -229,12 +237,73 @@ def _ci_p(claim: Claim, by_id: dict) -> list[Check]:
     status = CheckStatus.passed if ok else (
         CheckStatus.cannot_run if AMBIGUOUS_RE.search(text) else CheckStatus.failed)
     detail = (f"numbers: estimate={point[0]:g}, lo={lo[0]:g}, hi={hi[0]:g}, "
-              f"p={reported[0]:g}{comparator}; formula: {formula} -> p={expected_p:.6g}; "
+              f"p={reported[0]:g}{comparator}; CI level={ci_level}% (z={z_level:g}); "
+              f"formula: {formula} -> p={expected_p:.6g}; "
               + ("internally consistent" if status is CheckStatus.passed else
                  "definitions may differ; candidate for review, not an author error"
                  if status is CheckStatus.cannot_run else "inconsistent with reported p"))
     return [_make("ci_vs_p_value", claim, cites, status, detail,
                   reported[0], expected_p, tol)]
+
+
+def _correlation_p(claim: Claim, by_id: dict) -> list[Check]:
+    """Pearson r with n and p: t = r*sqrt((n-2)/(1-r^2)); normal approx. gated."""
+    text, cites = _quotes(claim, by_id)
+    if not re.search(r"correlat", text + " " + " ".join(
+            f"{v.context} {v.unit}" for v in claim.values), re.IGNORECASE):
+        return []
+    rval = next((v for v in _typed(claim, "estimate", "mean", "other")
+                 if "correlat" in v.context.lower()
+                 or re.search(r"\br\b", v.context, re.IGNORECASE)), None)
+    nval = next(iter(_typed(claim, "n")), None)
+    pval = next(iter(_typed(claim, "p_value")), None)
+    if not (rval and nval and pval):
+        return []
+    r, n, reported = (parse_number(rval.value), parse_number(nval.value),
+                      parse_number(pval.value))
+    if not (r and n and reported) or n[0] < 10 or abs(r[0]) >= 1:
+        return [_make("correlation_vs_p", claim, cites, CheckStatus.cannot_run,
+                      "definitions may differ: correlation check needs |r|<1 and n>=10 "
+                      "(normal approximation)")]
+    t = r[0] * math.sqrt((n[0] - 2) / (1 - r[0] ** 2))
+    expected_p = _two_sided_p(abs(t))
+    tol = _tol(reported[1]) + max(1e-4, 0.01 * expected_p)
+    status, detail = _judge("formula t=r*sqrt((n-2)/(1-r^2)), p=2*(1-Phi(|t|))",
+                            reported[0], expected_p, tol,
+                            bool(AMBIGUOUS_RE.search(text)))
+    detail = (f"numbers: r={r[0]:g}, n={n[0]:g}; method=Pearson correlation (normal "
+              f"approximation); assumptions=independent pairs; {detail}")
+    return [_make("correlation_vs_p", claim, cites, status, detail,
+                  reported[0], expected_p, tol)]
+
+
+def _regression_t(claim: Claim, by_id: dict) -> list[Check]:
+    """Coefficient with SE and p sharing a context: t=estimate/SE (normal approx.)."""
+    text, cites = _quotes(claim, by_id)
+    pval = next(iter(_typed(claim, "p_value")), None)
+    if not pval:
+        return []
+    for est in _typed(claim, "estimate", "mean"):
+        seval = next((v for v in _typed(claim, "se") if v.context == est.context), None)
+        if not seval:
+            continue
+        point, se, reported = (parse_number(est.value), parse_number(seval.value),
+                               parse_number(pval.value))
+        if not (point and se and reported) or se[0] <= 0:
+            return [_make("regression_t_vs_p", claim, cites, CheckStatus.cannot_run,
+                          "definitions may differ: non-positive standard error")]
+        t = point[0] / se[0]
+        expected_p = _two_sided_p(abs(t))
+        tol = _tol(reported[1]) + max(1e-4, 0.01 * expected_p)
+        status, detail = _judge("formula t=estimate/SE, p=2*(1-Phi(|t|))",
+                                reported[0], expected_p, tol,
+                                bool(AMBIGUOUS_RE.search(text)))
+        detail = (f"numbers: estimate={point[0]:g}, se={se[0]:g}; method=regression "
+                  f"coefficient (normal approximation); assumptions=SE matches the "
+                  f"estimate's context; {detail}")
+        return [_make("regression_t_vs_p", claim, cites, status, detail,
+                      reported[0], expected_p, tol)]
+    return []
 
 
 def _welch(claim: Claim, by_id: dict) -> list[Check]:
@@ -404,8 +473,8 @@ def _infer_values(claim: Claim, text: str) -> list[ReportedValue]:
     return values
 
 
-CHECKS = (_percent_count, _sum_parts, _estimate_ci, _ci_p, _welch,
-          _ranges, _declared_comparison)
+CHECKS = (_percent_count, _sum_parts, _estimate_ci, _ci_p, _correlation_p,
+          _regression_t, _welch, _ranges, _declared_comparison)
 
 
 def run_checks(claims: list[Claim], chunks: list[Chunk],

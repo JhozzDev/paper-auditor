@@ -34,13 +34,14 @@ from paper_auditor.dossier import assemble_dossier, write_dossier
 from paper_auditor.judge import apply_judgements, judge
 from paper_auditor.llm import LLM, write_run_stats
 from paper_auditor.gaps import assess_gaps, build_gaps, questions_for_authors
-from paper_auditor.ingest.code import ingest_code
+from paper_auditor.ingest.code import execute_script, ingest_code
 from paper_auditor.ingest.index import inventory, main_pdf, text_chunks_from_folder
 from paper_auditor.ingest.pdf import extract_pdf_chunks
 from paper_auditor.ingest.supplements import ingest_supplements
 from paper_auditor.ingest.tables import extract_table_chunks
 from paper_auditor.checks.consistency import run_consistency_checks
 from paper_auditor.checks.numeric import run_checks
+from paper_auditor.checks.recompute import run_recompute_checks
 from paper_auditor.verification import apply_verification
 from paper_auditor.schema import (Check, CheckStatus, Chunk, Citation, Claim, Dossier,
                                   EvaluationStatus, Gap, GapKind, Recommendation,
@@ -327,11 +328,33 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         if status is CheckStatus.passed:
             detail += PARSED_ONLY_NOTE  # "passed" here means readable, not verified
         data_checks.append(Check(name="data_supplements", status=status, detail=detail))
-    data_checks.append(Check(
-        name="code",
-        status=CheckStatus.cannot_run,
-        detail=(f"{len(scripts)} code file(s) discovered; Phase 1 never executes code."
-                if scripts else "No analysis code was supplied.")))
+    if scripts:
+        inspected = "; ".join(
+            f"{s['path']} ({s['language']}, deps={','.join(s.get('dependencies') or []) or 'none'}, "
+            f"inputs={','.join(s.get('inputs') or []) or 'none'}, "
+            f"outputs={','.join(s.get('outputs') or []) or 'none'})" for s in scripts)
+        if cfg.allow_code_execution:
+            runs = _stage(
+                "code_execution",
+                lambda: [execute_script(folder / s["path"], folder, cfg.code_exec_timeout_s)
+                         for s in scripts], [], errors)
+            failures = [r for r in runs if r["status"] != "executed"]
+            detail = (f"{len(scripts)} code file(s) inspected; opt-in execution: "
+                      f"{len(runs) - len(failures)} ran, {len(failures)} failed/timed out. "
+                      f"Execution alone does not reproduce reported results. "
+                      f"Runs: {runs}")
+            data_checks.append(Check(
+                name="code", status=(CheckStatus.cannot_run if not runs else
+                                     CheckStatus.failed if failures else CheckStatus.passed),
+                detail=detail[:3000]))
+        else:
+            data_checks.append(Check(
+                name="code", status=CheckStatus.cannot_run,
+                detail=f"{len(scripts)} code file(s) inspected (not executed; "
+                       f"set ALLOW_CODE_EXECUTION=1 to run): {inspected}"))
+    else:
+        data_checks.append(Check(name="code", status=CheckStatus.cannot_run,
+                                 detail="No analysis code was supplied."))
     inventory_detail = ("All expected folder items present." if not inv.missing
                         else "Not present in the supplied folder: " + "; ".join(inv.missing))
     data_checks.append(Check(
@@ -345,10 +368,14 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     numeric_elapsed = round(time.perf_counter() - numeric_started, 3)
     consistency_checks, consistency_by_claim = _stage(
         "consistency_checks", lambda: run_consistency_checks(claims, chunks), ([], {}), errors)
-    data_checks.extend(numeric_checks + consistency_checks)
+    recompute_checks, recompute_by_claim = _stage(
+        "recompute_checks",
+        lambda: run_recompute_checks(claims, chunks, folder, inv.files), ([], {}), errors)
+    data_checks.extend(numeric_checks + consistency_checks + recompute_checks)
     for claim in claims:
         for check in [*checks_by_claim.get(claim.id, []),
-                      *consistency_by_claim.get(claim.id, [])]:
+                      *consistency_by_claim.get(claim.id, []),
+                      *recompute_by_claim.get(claim.id, [])]:
             claim.checks.append(check)
             if check.status is CheckStatus.failed and check.citations:
                 claim.sub_findings.append(SubFinding(
@@ -487,6 +514,9 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
                      "consistency_checks": len(consistency_checks),
                      "consistency_failed": sum(c.status is CheckStatus.failed
                                                for c in consistency_checks),
+                     "recompute_checks": len(recompute_checks),
+                     "recompute_failed": sum(c.status is CheckStatus.failed
+                                             for c in recompute_checks),
                      "ocr_applied": bool(pdf_info.get("ocr_applied")),
                      "ocr_pages": pdf_info.get("ocr_pages") or [],
                      "ocr_omitted": pdf_info.get("ocr_omitted") or []}

@@ -346,7 +346,7 @@ CENTRAL_SECTIONS = ("abstract", "conclusion", "results", "introduction", "discus
                     "background")
 TABLE_KINDS = {"table", "figure"}
 VALUE_ROLES = Literal["estimate", "ci_low", "ci_high", "p_value", "n", "percent",
-                      "mean", "sd", "other"]
+                      "mean", "sd", "se", "other"]
 CLAIM_TYPES = Literal["effect", "association", "performance", "descriptive",
                       "methodological", "other"]
 

@@ -119,7 +119,7 @@ class Recommendation(str, Enum):
 
 
 ValueRole = Literal[
-    "estimate", "ci_low", "ci_high", "p_value", "n", "percent", "mean", "sd", "other"
+    "estimate", "ci_low", "ci_high", "p_value", "n", "percent", "mean", "sd", "se", "other"
 ]
 ClaimKind = Literal[
     "effect", "association", "performance", "descriptive", "methodological", "other"

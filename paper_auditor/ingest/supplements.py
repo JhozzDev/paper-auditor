@@ -118,6 +118,11 @@ def _tabular(paper_id: str, path: Path, rel: str, size: int
             except UnicodeDecodeError:
                 frame = pd.read_csv(path, sep=sep, low_memory=False, encoding="latin-1")
             frames = {path.stem: frame}
+    except ImportError as exc:
+        profile.update(status="unreadable",
+                       reason=f"missing optional dependency for {path.suffix.lower()} "
+                              f"files (e.g. xlrd for .xls): {exc}")
+        return chunks, profile
     except Exception as exc:
         profile.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
         return chunks, profile

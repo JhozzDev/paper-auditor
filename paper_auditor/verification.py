@@ -45,8 +45,13 @@ def apply_verification(claim: Claim) -> Claim:
     """Derive the three dimensions, combine them deterministically, record why."""
     claim.textual_support = _textual(claim)
     claim.data_validation, passed_checks = _data(claim)
-    claim.reproduction = (ReproductionStatus.reproduced if claim.reanalyzed
-                          else ReproductionStatus.not_attempted)
+    recomputed = [check for check in claim.checks if check.name == "data_recomputation"]
+    if any(check.status is CheckStatus.failed and check.citations for check in recomputed):
+        claim.reproduction = ReproductionStatus.discrepancy
+    elif claim.reanalyzed:
+        claim.reproduction = ReproductionStatus.reproduced
+    else:
+        claim.reproduction = ReproductionStatus.not_attempted
     dims = (f"textual={claim.textual_support.value}; "
             f"data={claim.data_validation.value} ({passed_checks} passed check(s)); "
             f"reproduction={claim.reproduction.value}")
