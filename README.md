@@ -138,6 +138,3 @@ python review.py papers/01_Meigs_2008_Type_2_Diabetes --out out --no-llm
 | Sin costos ocultos | `pricing.json` oficial, free tier por defecto |
 
 ---
-
-**paper-auditor** — Revisando ciencia con código, sin suposiciones.  
-Determinista · Trazable · $0 costo (modo `--no-llm`)
