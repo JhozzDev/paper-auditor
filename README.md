@@ -64,6 +64,22 @@ Precios en `pricing.json`: Tarifas oficiales AI Studio. Free tier activado por d
 
 ---
 
+## Tiempos de ejecución (benchmark `--no-llm`)
+
+| Paper | Páginas | Chunks | Tiempo promedio |
+|---|---|---|---|
+| Meigs 2008 | 12 | 133 | 3.9 s |
+| Cohen 2018 | 7 | 145 | 7.0 s |
+| Strittmatter 1993 | 5 | 52 | 6.8 s |
+| Parsons 2008 | 13 | 88 | 1.3 s |
+| Mathys 2019 | 24 | 361 | 93.5 s |
+
+**Benchmark total (5 papers):** ~112 s acumulado.
+
+*Tiempos medidos en máquina Windows Python 3.12, modo `--no-llm`, sin tracemalloc. Mathys domina el runtime por tablas pdfplumber (~92 s) y suplementos XLSX (~34 s).*
+
+---
+
 ## Fallo documentado (requerido por la convocatoria)
 
 **Paper:** Meigs 2008. **Etapa:** extracción de claims.
