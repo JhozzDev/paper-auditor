@@ -125,5 +125,17 @@ python review.py papers/01_Meigs_2008_Type_2_Diabetes --out out --no-llm
 
 ---
 
+## Run details
+
+**Modelos:** `MODEL_FAST=gemini-3.5-flash-lite`, `MODEL_STRONG=gemini-3.5-flash`
+**Proveedor:** Google AI Studio (clave en entorno, nunca hardcodeada)
+**Tiempo por paper (`--no-llm`):** Meigs 3.9s, Cohen 7.0s, Strittmatter 6.8s, Parsons 1.3s, Mathys 93.5s
+**Costo por paper:** `$0` modo determinista; `0.000000 (free tier)` con LLM y quota disponible
+**Tiempo de colección (5 papers):** ~112s acumulado (`benchmark.py`)
+**Tests:** `python -m pytest -q` → 135 passed
+**Sin costos ocultos:** `pricing.json` oficial, free tier por defecto
+
+---
+
 **paper-auditor** — Revisando ciencia con código, sin suposiciones.  
 Determinista · Trazable · $0 costo (modo `--no-llm`)
