@@ -64,7 +64,7 @@ Precios en `pricing.json`: Tarifas oficiales AI Studio. Free tier activado por d
 
 ---
 
-## Fallo documentado (requerido por la convocatoria)
+## Fallo documntado 
 
 **Paper:** Meigs 2008. **Etapa:** extracción de claims.
 
