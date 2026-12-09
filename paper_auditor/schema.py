@@ -21,7 +21,8 @@ Confidence = Literal["low", "medium", "high"]
 ClaimType = Literal["result", "background", "method", "unknown"]
 MAX_SUMMARY_WORDS = 150
 NO_EVIDENCE_LIMITATION = ("No verified citation supports a stronger recommendation; "
-                          "the conservative default (Major revision, low confidence) is retained.")
+                          "the conservative default (Major revision, low confidence) is retained "
+                          "for Accept/Reject calls.")
 
 
 
@@ -261,6 +262,8 @@ class Gap(BaseModel):
     kind: GapKind
     text: str
     citations: list[Citation] = Field(default_factory=list)
+    category: str = ""  # methodological|numerical_inconsistency|missing_*|parsing_limitation|unverified_claim
+    claim_ids: list[str] = Field(default_factory=list)
 
 
 class Dossier(BaseModel):
@@ -300,8 +303,9 @@ class Dossier(BaseModel):
         cannot = sum(1 for claim in self.claims if claim.verdict is Verdict.cannot)
         majority_cannot = bool(self.claims) and cannot * 2 > len(self.claims)
         if not self.justification:
-            if self.recommendation is not Recommendation.major:
+            if self.recommendation in {Recommendation.accept, Recommendation.reject}:
                 self.recommendation = Recommendation.major
+            # Minor stays Minor: absent justification alone never escalates to Major.
             self.confidence = "low"
             if NO_EVIDENCE_LIMITATION not in self.limitations:
                 self.limitations.append(NO_EVIDENCE_LIMITATION)

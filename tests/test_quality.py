@@ -85,6 +85,7 @@ def test_unparsed_file_is_a_limitation_not_an_author_question(tmp_path):
     (folder / "data" / "analysis.rda").write_bytes(b"not an R data file")
     dossier, _ = run_review(folder, out_dir=tmp_path / "outputs")
     assert dossier.questions == [
-        "Could the authors provide or clarify the missing item: analysis code or scripts?"]
+        "Could you provide the analysis code and software versions needed to "
+        "reproduce the reported results?"]
     assert any("Unparsed file" in item and "analysis.rda" in item
                for item in dossier.limitations)

@@ -33,7 +33,8 @@ from paper_auditor.config import Config
 from paper_auditor.dossier import assemble_dossier, write_dossier
 from paper_auditor.judge import apply_judgements, judge
 from paper_auditor.llm import LLM, write_run_stats
-from paper_auditor.gaps import assess_gaps, build_gaps, questions_for_authors
+from paper_auditor.gaps import (assess_gaps, build_gaps, dedupe_gaps,
+                                methodology_flags, questions_for_authors)
 from paper_auditor.ingest.code import execute_script, ingest_code
 from paper_auditor.ingest.index import inventory, main_pdf, text_chunks_from_folder
 from paper_auditor.ingest.pdf import extract_pdf_chunks
@@ -422,12 +423,15 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
     gap_justification: list[Citation] = []
     if assessment is None:
         limitations.append("LLM gap analysis unavailable; deterministic gaps fallback used.")
-        gaps = _stage("gaps_fallback", lambda: build_gaps(data_checks, missing), [], errors)
+        gaps = _stage("gaps_fallback", lambda: build_gaps(data_checks, missing, claims), [], errors)
         questions = _stage("questions_fallback", lambda: questions_for_authors(gaps), [], errors)
     else:
         gaps = list(assessment.gaps)
+        check_claim = {id(check): claim_id
+                       for claim_id, items in checks_by_claim.items() for check in items}
         gaps += [Gap(kind=GapKind.documented, text=f"{check.name}: {check.detail}",
-                     citations=check.citations)
+                     citations=check.citations, category="numerical_inconsistency",
+                     claim_ids=[check_claim[id(check)]] if id(check) in check_claim else [])
                  for check in numeric_checks
                  if check.status is CheckStatus.failed and check.citations]
         gaps += [gap for gap in _stage("gaps_missing", lambda: build_gaps([], missing), [], errors)
@@ -442,6 +446,18 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         llm_meta["gaps"] = {"tokens_estimate": gap_stats.get("context", {}).get("tokens_estimate"),
                             "dropped_citations": assessment.dropped_citations,
                             "summary_words": gap_stats.get("summary_words")}
+
+    # Parsing limits are technical, never author faults; causal-language flags too.
+    gaps += [Gap(kind=GapKind.missing, category="parsing_limitation",
+                 text=f"Parsing limitation (not a paper defect): {note}")
+             for note in unreadable_notes]
+    gaps += methodology_flags(claims, [chunk.text for chunk in chunks if chunk.kind == "text"])
+    gaps = dedupe_gaps(gaps)
+    if assessment is not None and not questions:
+        questions = questions_for_authors(gaps)
+    elif assessment is None:
+        questions = _stage("questions_final", lambda: questions_for_authors(gaps),
+                           questions, errors)
 
     text_total = sum(1 for chunk in chunks if chunk.kind == "text")
     named_sections = sum(1 for chunk in chunks if chunk.kind == "text"
@@ -549,13 +565,36 @@ def _emergency_dossier(folder: Path, out_dir: Path, exc: Exception) -> str | Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reproduce-audit one paper folder (Phase 1).")
-    parser.add_argument("paper_folder", help="folder containing paper.pdf, data/, supplements/")
+    parser.add_argument("paper_folder", nargs="?", default=None,
+                        help="folder containing paper.pdf, data/, supplements/")
+    parser.add_argument("--collection", default=None,
+                        help="outputs root with per-paper dossiers: write a collection summary")
     parser.add_argument("--out", default="outputs", help="output directory (default: outputs)")
     parser.add_argument("--lang", choices=["en", "es"], default="en", help="dossier language")
     parser.add_argument("--no-llm", action="store_true", help="force the Phase-1 degraded mode")
     parser.add_argument("--claims-only", action="store_true",
                         help="extract claims with the LLM, skip the verdict judge")
     args = parser.parse_args(argv)
+    if args.collection:
+        from paper_auditor.collection import (build_collection_report, load_dossiers,
+                                              render_collection_markdown)
+
+        dossiers = load_dossiers(args.collection)
+        report = build_collection_report(dossiers)
+        target = Path(args.out)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "collection_report.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        (target / "collection_report.md").write_text(
+            render_collection_markdown(report), encoding="utf-8")
+        print(f"collection: {len(dossiers)} paper(s), "
+              f"{len(report['shared_datasets'])} shared dataset identifier(s), "
+              f"{len(report['conflicting_findings'])} potential conflict(s)")
+        print(f"json: {target / 'collection_report.json'}")
+        print(f"markdown: {target / 'collection_report.md'}")
+        return 0
+    if not args.paper_folder:
+        parser.error("paper_folder is required unless --collection is given")
     cfg = Config.load(lang=args.lang, out_dir=args.out)
     cfg.no_llm = args.no_llm
     cfg.claims_only = args.claims_only

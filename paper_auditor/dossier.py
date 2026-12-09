@@ -109,8 +109,7 @@ def assemble_dossier(paper_id: str, title: str, claims: list[Claim],
     limitations = list(dict.fromkeys(limitations or []))
     if not justification:
         limitations.append(
-            "No verified citation supports a stronger recommendation; the conservative "
-            "default (Major revision, low confidence) is retained.")
+            "No verified citation supports a stronger recommendation.")
     llm_info = (metadata or {}).get("llm") or {}
     judged = bool(llm_info.get("judged"))
     if lang == "es":
@@ -204,11 +203,15 @@ def render_markdown(dossier: Dossier) -> str:
     documented = [gap for gap in dossier.gaps if gap.kind is GapKind.documented]
     missing = [gap for gap in dossier.gaps if gap.kind is GapKind.missing]
     lines += ["### Documented problems", ""]
-    lines += [f"- {gap.text}" + (f" (`{gap.citations[0].chunk_id}`)"
-                                 if gap.citations else "") for gap in documented] or \
+    lines += [f"- {gap.text}" + (f" [{gap.category}]" if gap.category else "")
+              + (f" (claims: {', '.join(gap.claim_ids)})" if gap.claim_ids else "")
+              + (f" (`{gap.citations[0].chunk_id}`)"
+                 if gap.citations else "") for gap in documented] or \
              ["- None demonstrated."]
     lines += ["", "### Missing information", ""]
-    lines += [f"- {gap.text}" for gap in missing] or ["- None identified."]
+    lines += [f"- {gap.text}" + (f" [{gap.category}]" if gap.category else "")
+              + (f" (claims: {', '.join(gap.claim_ids)})" if gap.claim_ids else "")
+              for gap in missing] or ["- None identified."]
     lines += ["", "## Questions for the authors", ""]
     lines += [f"{index}. {question}" for index, question in
               enumerate(dossier.questions, start=1)] or ["1. None."]

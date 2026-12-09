@@ -19,8 +19,54 @@ PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "gaps.md"
 MAX_SUMMARY_WORDS = 150
 
 
-def build_gaps(data_code_checks: list[Check], missing_items: list[str]) -> list[Gap]:
-    """Only failed checks become documented problems; paper absences become missing information."""
+NUMERICAL_CHECKS = {"percent_vs_count", "sum_parts_vs_total", "estimate_vs_ci",
+                    "ci_vs_p_value", "correlation_vs_p", "regression_t_vs_p",
+                    "welch_two_groups", "valid_ranges", "declared_comparison",
+                    "text_vs_table", "cross_document_consistency", "data_recomputation"}
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _category_for_check(name: str) -> str:
+    return "numerical_inconsistency" if name in NUMERICAL_CHECKS else "methodological"
+
+
+def _category_for_missing(item: str) -> str:
+    low = item.lower()
+    if "code" in low or "script" in low:
+        return "missing_code"
+    if "data" in low or "supplement" in low:
+        return "missing_supplementary"
+    return "missing_information"
+
+
+def _tokens(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall(text.lower()))
+
+
+def dedupe_gaps(gaps: list[Gap]) -> list[Gap]:
+    """Merge near-duplicate gaps (same kind/category, token Jaccard >= 0.8)."""
+    kept: list[Gap] = []
+    for gap in gaps:
+        tokens = _tokens(gap.text)
+        merged = False
+        for other in kept:
+            if other.kind is not gap.kind or other.category != gap.category:
+                continue
+            theirs = _tokens(other.text)
+            if tokens and theirs and len(tokens & theirs) / len(tokens | theirs) >= 0.8:
+                other.citations = list({(c.chunk_id, c.quote): c
+                                        for c in [*other.citations, *gap.citations]}.values())
+                other.claim_ids = list(dict.fromkeys([*other.claim_ids, *gap.claim_ids]))
+                merged = True
+                break
+        if not merged:
+            kept.append(gap)
+    return kept
+
+
+def build_gaps(data_code_checks: list[Check], missing_items: list[str],
+               claims=None) -> list[Gap]:
+    """Failed checks become documented problems; absences become missing information."""
     gaps: list[Gap] = []
     seen: set[str] = set()
     for check in data_code_checks:
@@ -31,25 +77,71 @@ def build_gaps(data_code_checks: list[Check], missing_items: list[str]) -> list[
             continue
         seen.add(key)
         gaps.append(Gap(kind=GapKind.documented, text=f"{check.name}: {check.detail}",
-                        citations=check.citations[:3]))
+                        citations=check.citations[:3],
+                        category=_category_for_check(check.name)))
     for item in missing_items:
         key = f"missing:{item[:100]}"
         if key in seen:
             continue
         seen.add(key)
-        gaps.append(Gap(kind=GapKind.missing, text=item))
-    return gaps
+        gaps.append(Gap(kind=GapKind.missing, text=item,
+                        category=_category_for_missing(item)))
+    for claim in claims or []:
+        if (claim.evaluation is EvaluationStatus.evaluated
+                and claim.verdict is Verdict.cannot):
+            gaps.append(Gap(
+                kind=GapKind.missing,
+                text=f"Claim {claim.id} was evaluated but no supporting evidence was found: "
+                     f"{claim.statement[:160]}",
+                citations=claim.citations[:1], category="unverified_claim",
+                claim_ids=[claim.id]))
+    return dedupe_gaps(gaps)
+
+
+_DESIGN_RE = re.compile(
+    r"\b(?:randomi[sz]ed|randomly assigned|placebo|blinded|double-blind|clinical trial|"
+    r"experimentally manipulated)\b", re.IGNORECASE)
+
+
+def methodology_flags(claims, texts: list[str]) -> list[Gap]:
+    """Causal language without any located experimental design signal -> missing info."""
+    corpus = "\n".join(texts)
+    if _DESIGN_RE.search(corpus):
+        return []
+    flags = []
+    for claim in claims or []:
+        if claim.claim_kind == "causal" and claim.citations:
+            flags.append(Gap(
+                kind=GapKind.missing,
+                text=(f"Claim {claim.id} uses causal language, but no randomized/"
+                      "experimental design was located in the supplied text; "
+                      "the causal framing needs justification."),
+                citations=claim.citations[:1], category="methodological",
+                claim_ids=[claim.id]))
+    return flags
 
 
 def questions_for_authors(gaps: list[Gap]) -> list[str]:
+    """Specific questions anchored to findings; parsing limits never become questions."""
     questions: list[str] = []
     seen: set[str] = set()
     for gap in gaps:
-        if gap.kind is GapKind.missing:
-            text = f"Could the authors provide or clarify the missing item: {gap.text.rstrip('.')}?"
+        if gap.category == "parsing_limitation":
+            continue  # a technical limitation, not an author fault
+        ids = f" (claim {', '.join(gap.claim_ids)})" if gap.claim_ids else ""
+        if gap.category == "numerical_inconsistency":
+            text = (f"Which reported value is correct for the inconsistency{ids} "
+                    f"in: {gap.text[:180].rstrip('.')}?")
+        elif gap.category == "unverified_claim":
+            text = (f"What additional evidence supports{ids}: {gap.text[:180].rstrip('.')}?")
+        elif gap.category == "missing_code":
+            text = ("Could you provide the analysis code and software versions needed "
+                    f"to reproduce the reported results{ids}?")
+        elif gap.kind is GapKind.missing:
+            text = f"Could the authors provide or clarify the missing item{ids}: {gap.text.rstrip('.')}?"
         else:
-            text = ("Could the authors clarify the reported inconsistency: "
-                    f"{gap.text.rstrip('.')}?")
+            text = ("Could the authors clarify the reported inconsistency"
+                    f"{ids}: {gap.text.rstrip('.')}?")
         key = text.lower()[:120]
         if key not in seen:
             seen.add(key)
@@ -229,13 +321,19 @@ def assess_gaps(claims, checks: list[Check], inventory: dict, limitations: list[
         dropped += rejected
         if not verified:
             continue
-        gaps.append(Gap(kind=GapKind.documented, text=problem.text, citations=verified))
+        gaps.append(Gap(kind=GapKind.documented, text=problem.text, citations=verified,
+                        category=("numerical_inconsistency" if re.search(
+                            r"\d|inconsist|differ|mismatch|contradict", problem.text, re.I)
+                            else "methodological")))
     for item in report.missing_information:
-        gaps.append(Gap(kind=GapKind.missing, text=item.text))
+        gaps.append(Gap(kind=GapKind.missing, text=item.text,
+                        category=_category_for_missing(item.text)))
     if not any(gap.kind is GapKind.missing and gap.text == item
                for gap in gaps for item in inventory.get("missing") or []):
-        gaps.extend(Gap(kind=GapKind.missing, text=item)
+        gaps.extend(Gap(kind=GapKind.missing, text=item,
+                        category=_category_for_missing(item))
                     for item in inventory.get("missing") or [])
+    gaps = dedupe_gaps(gaps)
 
     questions: list[str] = []
     for question in report.questions:
@@ -269,6 +367,16 @@ def assess_gaps(claims, checks: list[Check], inventory: dict, limitations: list[
         recommendation, confidence = Recommendation.major, "medium"
     elif confidence == "high" and not justification:
         confidence = "medium"
+    # Missing files alone never justify Major/Reject: without a documented
+    # problem or a contradicted claim, severity caps at Minor revision.
+    contradicted_claim = any(
+        claim.verdict is Verdict.not_supported
+        or any(sub.get("contradicted") for sub in claim.sub_findings) for claim in claims)
+    if (recommendation in {Recommendation.major, Recommendation.reject}
+            and justification
+            and not any(gap.kind is GapKind.documented for gap in gaps)
+            and not contradicted_claim):
+        recommendation, confidence = Recommendation.minor, "medium"
     stats["dropped_citations"] = dropped
     stats["confidence"] = confidence
     return GapAssessment(gaps, questions, recommendation, confidence, justification,
