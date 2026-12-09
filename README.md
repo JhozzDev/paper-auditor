@@ -118,9 +118,10 @@ compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
   claims, BM25, juez LLM en paralelo y cierre narrativo.
 - `paper_auditor/llm.py`: adaptadores oficiales de Gemini y OpenAI importados de
   forma diferida, `call_json` / `ocr_page`, limitador, caché, telemetría y costos.
-- `paper_auditor/checks/numeric.py`, `numeric_audit.py`,
-  `numeric_verification.py`, `stage2_verifier.py`: verificación numérica en código
-  puro y una CLI independiente (`python stage2_verifier.py --dossier ... --paper-dir ...`).
+- `paper_auditor/checks/numeric.py`, `checks/consistency.py`, `numeric_audit.py`,
+  `numeric_verification.py`, `stage2_verifier.py`: verificación numérica y de
+  coherencia entre documentos en código puro, más una CLI independiente
+  (`python stage2_verifier.py --dossier ... --paper-dir ...`).
 - `paper_auditor/dossier.py`, `schema.py`, `config.py`: contratos, renderer y
   configuración.
 - `prompts/*.md`, `pricing.json`, `THIRD_PARTY.md`: prompts editables, precios y
@@ -154,9 +155,12 @@ compárala con `tokens_in`, `tokens_cached` y `tokens_out` de `run_stats.json`.
 7. **Verificación de citas** (`verify_citations.py`): el `chunk_id` debe existir y
    la quote debe aparecer en el chunk (normalizando caso, espacios, unicode y
    guiones). Las ubicaciones legibles se derivan por código.
-8. **Auditoría numérica** (`checks/numeric.py` y `numeric_audit.py`, sin LLM): ocho
-   comprobaciones con fórmula y números en `detail`. Los desacuerdos ambiguos son
-   `cannot_run` con «definitions may differ», nunca una acusación a los autores.
+8. **Auditoría numérica y coherencia** (`checks/numeric.py`,
+   `checks/consistency.py`, `numeric_audit.py`, sin LLM): ocho comprobaciones
+   numéricas y contraste del mismo valor entre abstract, resultados, discusión,
+   tablas/captions y suplementos. Cada hallazgo lleva fórmula, números y quotes
+   verificadas; los desacuerdos ambiguos son `cannot_run` con «definitions may
+   differ», nunca una acusación a los autores.
 9. **Gaps y recomendación** (`gaps.py`): una llamada `strong` con
    `prompts/gaps.md`; el código re-verifica citas, separa problemas documentados
    de información ausente y calibra la confianza.
@@ -214,6 +218,12 @@ Los checks son genéricos (no hay reglas específicas de un paper ni de un campo
 6. coherencia texto vs tabla con el mismo contexto;
 7. rangos válidos (p, porcentaje, AUC/C statistic, SD);
 8. comparaciones declaradas («significantly» / «no significant»).
+
+Además, `checks/consistency.py` busca el mismo valor en secciones distintas
+(abstract, resultados, discusión, tablas/captions y suplementos) y solo compara
+cuando hay solapamiento de contexto; un número coincidente es `passed` y uno
+distinto es `failed` salvo que el texto diga «approximately», «adjusted» o
+similar, en cuyo caso es `cannot_run`.
 
 La tolerancia por redondeo es `0.5 * 10^-k` más el error propagado. Un check
 `failed` con citas verificadas añade un `sub_finding` contradicho al claim y un

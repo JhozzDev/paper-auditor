@@ -39,6 +39,7 @@ from paper_auditor.ingest.index import inventory, main_pdf, text_chunks_from_fol
 from paper_auditor.ingest.pdf import extract_pdf_chunks
 from paper_auditor.ingest.supplements import ingest_supplements
 from paper_auditor.ingest.tables import extract_table_chunks
+from paper_auditor.checks.consistency import run_consistency_checks
 from paper_auditor.checks.numeric import run_checks
 from paper_auditor.schema import (Check, CheckStatus, Chunk, Citation, Claim, Dossier,
                                   EvaluationStatus, Gap, GapKind, Recommendation,
@@ -341,9 +342,12 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
         "numeric_checks",
         lambda: run_checks(claims, chunks, cfg.numeric_timeout_s), ([], {}), errors)
     numeric_elapsed = round(time.perf_counter() - numeric_started, 3)
-    data_checks.extend(numeric_checks)
+    consistency_checks, consistency_by_claim = _stage(
+        "consistency_checks", lambda: run_consistency_checks(claims, chunks), ([], {}), errors)
+    data_checks.extend(numeric_checks + consistency_checks)
     for claim in claims:
-        for check in checks_by_claim.get(claim.id, []):
+        for check in [*checks_by_claim.get(claim.id, []),
+                      *consistency_by_claim.get(claim.id, [])]:
             claim.checks.append(check)
             if check.status is CheckStatus.failed and check.citations:
                 claim.sub_findings.append(SubFinding(
@@ -477,6 +481,9 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
                      "numeric_failed": sum(c.status is CheckStatus.failed for c in numeric_checks),
                      "numeric_cannot_run": sum(c.status is CheckStatus.cannot_run
                                                for c in numeric_checks),
+                     "consistency_checks": len(consistency_checks),
+                     "consistency_failed": sum(c.status is CheckStatus.failed
+                                               for c in consistency_checks),
                      "ocr_applied": bool(pdf_info.get("ocr_applied")),
                      "ocr_pages": pdf_info.get("ocr_pages") or [],
                      "ocr_omitted": pdf_info.get("ocr_omitted") or []}
