@@ -256,10 +256,32 @@ def _candidates(chunks: list[Chunk], skipped: dict[str, int] | None = None) -> l
     return rows
 
 
+def _classify_kind(statement: str, section: str = "") -> str:
+    """Methodology kind from textual signals; later stages may gate checks on it."""
+    low = statement.lower()
+    if re.search(r"\b(?:no|not|without|failed to)\b[^.]{0,40}\b(?:significant|associated|"
+                 r"difference|effect|improvement)\b", low):
+        return "negative"
+    if re.search(r"\b(?:predict\w*|prognostic|forecast\w*|classifier|discriminat\w*)\b", low):
+        return "predictive"
+    if re.search(r"\b(?:caus\w*|led to|effect of|randomi[sz]ed|intervention)\b", low):
+        return "causal"
+    if re.search(r"\b(?:compar\w*|versus|vs\.?|higher than|lower than|outperform\w*)\b", low):
+        return "comparative"
+    if re.search(r"\b(?:associat\w*|correlat\w*|linked to|related to)\b", low):
+        return "association"
+    if METHOD_SECTION.search(section):
+        return "methodological"
+    if re.search(r"\b(?:prevalence|proportion|characteristics|median|mean)\b", low):
+        return "descriptive"
+    return "other"
+
+
 def _make_claim(index: int, statement: str, chunk: Chunk, numbers: list[str],
                 quote: str, ctype: str) -> Claim:
     return Claim(
         id=f"C{index}", statement=statement, section=chunk.section, claim_type=ctype,
+        claim_kind=_classify_kind(statement, chunk.section or ""),
         reported_values=numbers, source_chunk_ids=[chunk.id],
         citations=[Citation(chunk_id=chunk.id, quote=quote)],
         verdict=Verdict.cannot, rubric_label=RubricLabel.cannot,
@@ -348,7 +370,8 @@ TABLE_KINDS = {"table", "figure"}
 VALUE_ROLES = Literal["estimate", "ci_low", "ci_high", "p_value", "n", "percent",
                       "mean", "sd", "se", "other"]
 CLAIM_TYPES = Literal["effect", "association", "performance", "descriptive",
-                      "methodological", "other"]
+                      "methodological", "causal", "comparative", "predictive",
+                      "negative", "other"]
 
 
 class ClaimValue(BaseModel):
@@ -515,7 +538,8 @@ def extract_claims(chunks: list[Chunk], llm: LLM, limit: int = 8,
         # The dossier schema uses coarse claim types; keep the model's finer type in claim_kind.
         coarse = {"effect": "result", "association": "result", "performance": "result",
                   "descriptive": "background", "methodological": "method",
-                  "other": "unknown"}[item.type]
+                  "causal": "result", "comparative": "result", "predictive": "result",
+                  "negative": "result", "other": "unknown"}[item.type]
         claims.append(Claim(
             id=f"C{len(claims) + 1}", statement=item.text, section=by_id[hit].section,
             claim_type=coarse, claim_kind=item.type,

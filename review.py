@@ -180,7 +180,9 @@ def run_review(paper_folder: str | Path, out_dir: str | Path = "outputs",
 
     supp_chunks, profiles = _stage(
         "supplement_ingest",
-        lambda: ingest_supplements(paper_id, folder, files=inv.files), ([], []), errors)
+        lambda: ingest_supplements(paper_id, folder, files=inv.files,
+                                   llm=llm if not llm_issues else None, cfg=cfg),
+        ([], []), errors)
     chunks.extend(supp_chunks)
     code_chunks, scripts = _stage(
         "code_ingest", lambda: ingest_code(paper_id, folder), ([], []), errors)

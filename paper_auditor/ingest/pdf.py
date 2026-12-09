@@ -284,6 +284,31 @@ def _join_lowercase_continuations(chunks: list[Chunk]) -> list[Chunk]:
     return kept
 
 
+def _column_order(lines: list[tuple], width: float) -> list[tuple]:
+    """Two-column pages: read the left column top-to-bottom, then the right.
+
+    Only when most lines are narrower than a full-width line and both halves
+    have several lines; otherwise the reader's native order is kept.
+    """
+    if width <= 0 or len(lines) < 8:
+        return lines
+    mid = width / 2.0
+
+    def box(line):
+        bbox = line[4] if len(line) > 4 else []
+        return bbox if len(bbox) >= 4 else [0.0, 0.0, 0.0, 0.0]
+
+    narrow = [line for line in lines if box(line)[2] - box(line)[0] < 0.62 * width]
+    if len(narrow) < 0.7 * len(lines):
+        return lines
+    left = sum(1 for line in narrow if (box(line)[0] + box(line)[2]) / 2.0 < mid)
+    right = len(narrow) - left
+    if min(left, right) < 4:
+        return lines
+    return sorted(lines, key=lambda line: (
+        0 if (box(line)[0] + box(line)[2]) / 2.0 < mid else 1, box(line)[1]))
+
+
 def _paragraphs(text: str) -> list[str]:
     return [part for part in _split_large(_clean(text)) if len(part) >= 40]
 
@@ -329,7 +354,9 @@ def _ocr_pages(doc, info: dict, paper_id: str, kind: str, rel_path: str | None,
     """Transcribe rendered pages with the active provider and emit normal chunks."""
     if not info.get("scanned") or llm is None or not getattr(cfg, "ocr_enabled", False):
         return
-    candidates = [item["page"] for item in info.get("page_stats", [])]
+    # OCR only the affected pages (scanned or almost no native text), never all pages.
+    candidates = [item["page"] for item in info.get("page_stats", [])
+                  if item.get("scanned") or item.get("chars", 0) < 50]
     limit = max(1, getattr(cfg, "ocr_max_pages", 12))
     pages, info["ocr_omitted"] = candidates[:limit], candidates[limit:]
 
@@ -348,8 +375,10 @@ def _ocr_pages(doc, info: dict, paper_id: str, kind: str, rel_path: str | None,
     try:
         for page_no, (text, reason) in results:
             if not text:
+                info.setdefault("ocr_failed", []).append(page_no)
                 continue
             info["ocr_pages"].append(page_no)
+            info.setdefault("ocr_quality", []).append({"page": page_no, "chars": len(text)})
             page = doc[page_no - 1]
             section = "Front matter" if page_no == 1 else "Body"
             for block in re.split(r"\n\s*\n", text):
@@ -379,7 +408,8 @@ def extract_pdf_chunks(paper_id: str, pdf_path: str | Path, kind: str = "text",
     info = {"path": rel_path or path.name, "pages": 0, "pages_read": 0, "truncated": False,
             "scanned": False, "title": "", "error": None, "reader": None, "chars": 0,
             "chars_total": 0, "pages_with_text": 0, "pages_scanned": 0,
-            "page_stats": [], "ocr_applied": False, "ocr_pages": [], "ocr_omitted": []}
+            "page_stats": [], "ocr_applied": False, "ocr_pages": [], "ocr_omitted": [],
+            "ocr_failed": [], "ocr_quality": []}
     try:
         import pymupdf as fitz  # PyMuPDF >= 2.0
     except ImportError:
@@ -446,7 +476,7 @@ def _extract_fitz(paper_id, path, kind, rel_path, max_pages, info, fitz,
                 info["page_stats"].append(
                     {"page": page_no, "chars": page_chars, "images": len(image_blocks),
                      "scanned": page_chars < 50 and large_image})
-                pages.append((page_no, lines))
+                pages.append((page_no, _column_order(lines, float(page.rect.width))))
             info["pages_read"] = len(pages)
 
             page_title = _page_title(pages[0][1]) if pages else ""
@@ -596,7 +626,8 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
                 text = page.extract_text() or ""
                 info["chars"] += len(text)
                 info["page_stats"].append(
-                    {"page": page_no, "chars": len(text), "images": 0, "scanned": False})
+                    {"page": page_no, "chars": len(text), "images": 0,
+                     "scanned": len(text.strip()) < 50})
                 if not info["title"] and text.strip():
                     info["title"] = text.splitlines()[0].strip()[:200]
                 current: list[str] = []
@@ -616,6 +647,10 @@ def _extract_pdfplumber(paper_id, path, kind, rel_path, max_pages, info) -> tupl
             meta_title = meta.get("Title") or meta.get("title") or ""
             info["title"], info["title_source"] = resolve_title(meta_title, info.get("title", ""))
             _finalize_page_stats(info)
+            if info.get("pages_scanned"):
+                info["error"] = ((info.get("error") or "") +
+                                 " scanned pages detected by the fallback reader; "
+                                 "OCR requires PyMuPDF").strip()
             chunks = _join_lowercase_continuations(chunks)
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"

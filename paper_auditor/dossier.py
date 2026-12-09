@@ -152,6 +152,8 @@ def render_markdown(dossier: Dossier) -> str:
             lines.append(f"{index}. **{claim.id}** — {claim.statement}")
             if claim.section:
                 lines.append(f"   - Section: {claim.section}")
+            if claim.claim_kind:
+                lines.append(f"   - Kind: {claim.claim_kind}")
             if claim.reported_values:
                 lines.append(f"   - Reported values: {', '.join(claim.reported_values)}")
     else:

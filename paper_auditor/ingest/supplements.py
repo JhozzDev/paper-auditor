@@ -242,15 +242,15 @@ def _text_chunks(paper_id: str, path: Path, rel: str) -> tuple[list[Chunk], dict
                     "error": None}
 
 
-def _one_file(paper_id: str, folder: Path, rel: str, size: int
-              ) -> tuple[list[Chunk], dict]:
+def _one_file(paper_id: str, folder: Path, rel: str, size: int,
+              llm=None, cfg=None) -> tuple[list[Chunk], dict]:
     path = folder / rel
     ext = path.suffix.lower()
     if ext in TABULAR:
         return _tabular(paper_id, path, rel, size)
     if ext == ".pdf":
         chunks, info = extract_pdf_chunks(paper_id, path, kind="supplement",
-                                          rel_path=rel, max_pages=80)
+                                          rel_path=rel, max_pages=80, llm=llm, cfg=cfg)
         return chunks, {"path": rel, "kind": "pdf", "status": "ingested",
                         "pages": info.get("pages"), "scanned": info.get("scanned"),
                         "error": info.get("error")}
@@ -290,7 +290,7 @@ def _candidate_files(folder: Path) -> list[tuple[str, int]]:
 
 
 def ingest_supplements(paper_id: str, folder: Path,
-                       files: list[dict] | None = None
+                       files: list[dict] | None = None, llm=None, cfg=None
                        ) -> tuple[list[Chunk], list[dict]]:
     """Inventory-driven. A failure is recorded per file, never fatal."""
     folder = Path(folder)
@@ -309,7 +309,7 @@ def ingest_supplements(paper_id: str, folder: Path,
     profiles: list[dict] = []
     for rel, size in entries:
         try:
-            new_chunks, profile = _one_file(paper_id, folder, rel, size)
+            new_chunks, profile = _one_file(paper_id, folder, rel, size, llm=llm, cfg=cfg)
         except Exception as exc:
             new_chunks, profile = [], {"path": rel, "status": "unreadable",
                                        "error": f"{type(exc).__name__}: {exc}"}
